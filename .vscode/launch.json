@@ -1,0 +1,19 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "xtc-tools.xrun",
+            "request": "launch",
+            "name": "Run Hello World",
+            "executable": "${workspaceFolder}/bin/Debug/hello_world_Debug.xe",
+            "adapterId": "F8T2E2RE"
+        },
+        {
+            "type": "xtc-tools.debug",
+            "request": "launch",
+            "name": "Debug Hello World",
+            "program": "${workspaceFolder}/bin/Debug/hello_world_Debug.xe",
+            "adapterId": "F8T2E2RE"
+        }
+    ]
+}

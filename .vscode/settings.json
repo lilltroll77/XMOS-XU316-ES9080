@@ -1,0 +1,4 @@
+{
+    "cmake.generator": "Unix Makefiles",
+    "xtc-tools.runOutputLocation": "terminal"
+}
