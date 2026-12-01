@@ -1,0 +1,16 @@
+#ifndef SPDIF_ASRC_H_
+#define SPDIF_ASRC_H_
+
+#include <stdint.h>
+#include <xccompat.h>
+
+/* 48 kHz S/PDIF to 48 kHz I2S. ASRC, the async FIFO producer and the
+   FIFO consumer all use the XS3 VPU, so call every function here from
+   the same thread. */
+void spdif_asrc_init(void);
+void spdif_asrc_input(int32_t left, int32_t right, int32_t timestamp);
+void spdif_asrc_output(REFERENCE_PARAM(int32_t, left),
+                       REFERENCE_PARAM(int32_t, right),
+                       int32_t timestamp);
+
+#endif

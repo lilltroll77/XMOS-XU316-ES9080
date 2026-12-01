@@ -1,70 +1,62 @@
 #include <platform.h>
 #include <stdio.h>
 #include <stdint.h>
-#include <stddef.h>
 #include <timer.h>
 #include <xclib.h>
 #include <xs1.h>
-#include <spdif.h>
+#include <math.h>
 #include "init_DAC.h"
+#include "audio_fs.h"
 
-/* Balanserad utnivå i dBV. Giltiga heltal: -120 till 12.
-   0 ger 1 Vrms differentiellt (0 dBV), inte 0 V.
-   0 dBFS differentiellt är 4 Vrms. */
-#define BALANCED_DBV 0
 
-/* gain_q31_from_dbv är Q31. 0 dBV ger 2^29. */
-int gain_q31_from_dbv(int dbv);
-int millivolts_from_dbv(int dbv);
 
-/* Uncomment to capture raw pin data instead of the S/PDIF receiver and I2S output. */
-// #define SPDIF_LOGIC_ANALYZER
+#define FS 88200
+
+/* Divider is MCLK/fs. The 44.1 family uses the same codes after the PLL
+   has made the system clock 45.1584 MHz. */
+#if FS == 44100
+#define DAC_MCLK_FS FS1024
+#define DAC_USE_PLL 1
+#elif FS == 48000
+#define DAC_MCLK_FS FS1024
+#define DAC_USE_PLL 0
+#elif FS == 88200
+#define DAC_MCLK_FS FS512
+#define DAC_USE_PLL 1
+#elif FS == 96000
+#define DAC_MCLK_FS FS512
+#define DAC_USE_PLL 0
+#elif FS == 176400
+#define DAC_MCLK_FS FS256
+#define DAC_USE_PLL 1
+#elif FS == 192000
+#define DAC_MCLK_FS FS256
+#define DAC_USE_PLL 0
+#elif FS == 384000
+#define DAC_MCLK_FS FS128
+#define DAC_USE_PLL 0
+#else
+#error FS must be 44100, 48000, 88200, 96000, 176400, 192000 or 384000
+#endif
+
+/* One exact repeat of 1 kHz. 44100 and 88200 need 10 ms (441 samples). */
+#if (FS == 44100) || (FS == 88200)
+#define TONE_SAMPLES 441
+#elif FS == 176400
+#define TONE_SAMPLES 882
+#elif FS == 48000
+#define TONE_SAMPLES 48
+#elif FS == 96000
+#define TONE_SAMPLES 96
+#elif FS == 192000
+#define TONE_SAMPLES 192
+#elif FS == 384000
+#define TONE_SAMPLES 384
+#endif
+
+static int32_t tone[TONE_SAMPLES];
 
 on tile[1]: out port p_spdif_mux = PORT_SPDIF_MUX;
-on tile[1]: clock clk_spdif = XS1_CLKBLK_1;
-
-#ifdef SPDIF_LOGIC_ANALYZER
-
-on tile[1]: in buffered port:32 p_spdif_raw = PORT_SPDIF_IN;
-
-/* 200 KiB of packed pin samples. Reference clock is 100 MHz, divide 0. */
-#define CAPTURE_BYTES (200 * 1024)
-#define CAPTURE_WORDS (CAPTURE_BYTES / 4)
-
-static uint32_t spdif_raw[CAPTURE_WORDS];
-
-static void capture_spdif_pin(void)
-{
-    unsigned i;
-
-    stop_clock(clk_spdif);
-    configure_clock_ref(clk_spdif, 0);
-    configure_in_port(p_spdif_raw, clk_spdif);
-    start_clock(clk_spdif);
-
-    for (i = 0; i < CAPTURE_WORDS; i++) {
-        p_spdif_raw :> spdif_raw[i];
-    }
-
-    stop_clock(clk_spdif);
-
-    printf("LOGIC_BEGIN words=%u sample_hz=100000000 lsb=oldest\n", CAPTURE_WORDS);
-    fflush(stdout);
-    for (i = 0; i < CAPTURE_WORDS; i += 8) {
-        printf("%08x %08x %08x %08x %08x %08x %08x %08x\n",
-               spdif_raw[i], spdif_raw[i + 1], spdif_raw[i + 2], spdif_raw[i + 3],
-               spdif_raw[i + 4], spdif_raw[i + 5], spdif_raw[i + 6], spdif_raw[i + 7]);
-        if ((i & 511) == 0) {
-            fflush(stdout);
-        }
-    }
-    printf("LOGIC_END\n");
-    fflush(stdout);
-}
-
-#else
-
-on tile[1]: in port p_spdif_rx = PORT_SPDIF_IN;
 on tile[1]: port p_scl = PORT_SCL;
 on tile[1]: port p_sda = PORT_SDA;
 
@@ -76,117 +68,11 @@ on tile[0]: clock clk_i2s = XS1_CLKBLK_1;
 on tile[0]: in port p_wclk = PORT_DAC_WCLK;
 on tile[0]: out buffered port:32 p_dac_data[4] = {PORT_DAC_DATA0, PORT_DAC_DATA1, PORT_DAC_DATA2, PORT_DAC_DATA3};
 
-/* 48 kHz, 0 dBFS, 24-bit left-aligned. One table period is 1/2/3/4 kHz.
-   Balanced level is set with macs against a Q31 gain. 0 dBV is exactly 1/4. */
-static const int sine_1k[48] = {
-    0, 280302848, 555809536, 821806336, 1073741568, 1307304960,
-    1518500096, 1703713024, 1859775232, 1984015872, 2074309632, 2129111296,
-    2147483392, 2129111296, 2074309632, 1984015872, 1859775232, 1703713024,
-    1518500096, 1307304960, 1073741568, 821806336, 555809536, 280302848,
-    0, -280302848, -555809536, -821806336, -1073741568, -1307304960,
-    -1518500096, -1703713024, -1859775232, -1984015872, -2074309632, -2129111296,
-    -2147483392, -2129111296, -2074309632, -1984015872, -1859775232, -1703713024,
-    -1518500096, -1307304960, -1073741824, -821806336, -555809536, -280302848
-};
-
-static const int sine_2k[48] = {
-    0, 555809536, 1073741568, 1518500096, 1859775232, 2074309632,
-    2147483392, 2074309632, 1859775232, 1518500096, 1073741568, 555809536,
-    0, -555809536, -1073741568, -1518500096, -1859775232, -2074309632,
-    -2147483392, -2074309632, -1859775232, -1518500096, -1073741824, -555809536,
-    0, 555809536, 1073741824, 1518500096, 1859775232, 2074309632,
-    2147483392, 2074309632, 1859775232, 1518500096, 1073741568, 555809536,
-    0, -555809536, -1073741568, -1518500096, -1859775232, -2074309632,
-    -2147483392, -2074309632, -1859775232, -1518500096, -1073741824, -555809536
-};
-
-static const int sine_3k[48] = {
-    0, 821806336, 1518500096, 1984015872, 2147483392, 1984015872,
-    1518500096, 821806336, 0, -821806336, -1518500096, -1984015872,
-    -2147483392, -1984015872, -1518500096, -821806336, 0, 821806336,
-    1518500096, 1984015872, 2147483392, 1984015872, 1518500096, 821806336,
-    0, -821806336, -1518500096, -1984015872, -2147483392, -1984015872,
-    -1518500096, -821806336, 0, 821806336, 1518500096, 1984015872,
-    2147483392, 1984015872, 1518500096, 821806336, 0, -821806336,
-    -1518500096, -1984015872, -2147483392, -1984015872, -1518500096, -821806336
-};
-
-static const int sine_4k[48] = {
-    0, 1073741568, 1859775232, 2147483392, 1859775232, 1073741568,
-    0, -1073741568, -1859775232, -2147483392, -1859775232, -1073741824,
-    0, 1073741824, 1859775232, 2147483392, 1859775232, 1073741568,
-    0, -1073741568, -1859775232, -2147483392, -1859775232, -1073741824,
-    0, 1073741824, 1859775232, 2147483392, 1859775232, 1073741824,
-    0, -1073741568, -1859775232, -2147483392, -1859775232, -1073741824,
-    0, 1073741568, 1859775232, 2147483392, 1859775232, 1073741824,
-    0, -1073741568, -1859775232, -2147483392, -1859775232, -1073741824
-};
-
-/* (sample * gain) >> 31. gain is Q31. macs is the signed 32x32 MACCS.
-   lextract keeps bits 31..62: high word, low word, position 31, width 32.
-   Inline asm, so Debug -O0 does not first store the 64-bit product. */
-static int scale_sample(int sample, int gain)
-{
-    signed hi;
-    unsigned lo;
-    int scaled;
-
-    {hi, lo} = macs(sample, gain, 0, 0);
-    asm("lextract %0, %1, %2, %3, 32"
-        : "=r"(scaled)
-        : "r"(hi), "r"(lo), "r"(31));
-    return scaled;
-}
-
-/* One sample per TRS jack, in jack order 1..4. */
-static void SignalGen(streaming chanend c_audio)
-{
-    const int gain = gain_q31_from_dbv(BALANCED_DBV);
-    unsigned n = 0;
-
-    while (1) {
-        c_audio <: scale_sample(sine_1k[n], gain);
-        c_audio <: scale_sample(sine_2k[n], gain);
-        c_audio <: scale_sample(sine_3k[n], gain);
-        c_audio <: scale_sample(sine_4k[n], gain);
-        n++;
-        if (n == 48) {
-            n = 0;
-        }
-    }
-}
-
-#if 0
-/* Called from the commented S/PDIF tasks in main(). */
-static void forward_spdif(streaming chanend c_rx, streaming chanend c_i2s)
-{
-    int32_t sample;
-    size_t index;
-    int32_t pending_left;
-    int have_left = 0;
-
-    while (1) {
-        select {
-            case spdif_rx_sample(c_rx, sample, index):
-                if (index == 0) {
-                    pending_left = sample;
-                    have_left = 1;
-                } else if (have_left) {
-                    c_i2s <: pending_left;
-                    c_i2s <: sample;
-                    have_left = 0;
-                }
-                break;
-        }
-    }
-}
-#endif
-
 static void configure_dac(chanend c_powered, chanend c_ready, client i2c_master_if i2c)
 {
     int ready;
     c_powered :> ready;
-    init_DACMaster(i2c, FS1024);
+    init_DACMaster(i2c, DAC_MCLK_FS, DAC_USE_PLL);
     c_ready <: 1;
 }
 
@@ -209,17 +95,17 @@ static void write_i2s_pairs(int32_t trs1, int32_t trs2, int32_t trs3, int32_t tr
     p_dac_data[3] <: t3;
 }
 
-/* ES9080 is I2S master (reg 77 = 0x10). XMOS is the slave on the four data lines. */
-static void i2s_dac(streaming chanend c_audio, chanend c_powered, chanend c_ready)
+/* ES9080 is I2S master (reg 77 = 0x10). XMOS is the slave on the four data lines.
+   1 kHz on TRS1 and TRS2. S/PDIF and ASRC are not started. */
+static void i2s_dac(chanend c_powered, chanend c_ready)
 {
     unsigned i;
     int ready;
     unsigned t;
-    int32_t pair1;
-    int32_t pair2;
-    int32_t pair3;
-    int32_t pair4;
-    int level_mv;
+    unsigned n = 0;
+    const double two_pi = 6.28318530717958647692;
+    /* -12 dB. 0 dBFS differential is about 4 Vrms, so this is about 1 Vrms. */
+    const double amplitude = 8388607.0 / 4.0;
 
     printf("Hello World!\n");
     fflush(stdout);
@@ -245,9 +131,19 @@ static void i2s_dac(streaming chanend c_audio, chanend c_powered, chanend c_read
     c_powered <: 1;
     c_ready :> ready;
 
-    level_mv = millivolts_from_dbv(BALANCED_DBV);
-    printf("TRS1 1 kHz, TRS2 2 kHz, TRS3 3 kHz, TRS4 4 kHz. %d dBV, %d.%03d Vrms balanserat. Väntar på WCLK.\n",
-           BALANCED_DBV, level_mv / 1000, level_mv % 1000);
+    /* sin() in double is about 27 us on this tile. A 96 kHz slot is 10.4 us,
+       so the call cannot sit in the sample loop. One exact period is enough. */
+    for (i = 0; i < TONE_SAMPLES; i++) {
+        double y = sin(two_pi * (double)i * 1000.0 / (double)FS) * amplitude;
+        int q = (int)(y + (y < 0.0 ? -0.5 : 0.5));
+        tone[i] = q << 8;
+    }
+
+#if DAC_USE_PLL
+    printf("1 kHz sin(), %d sampel, %d Hz. PLL 49.152 MHz till 45.1584 MHz. TRS1 och TRS2 ca 1 Vrms balanserat, TRS3 och TRS4 tysta. Väntar på WCLK.\n", TONE_SAMPLES, FS);
+#else
+    printf("1 kHz sin(), %d sampel, %d Hz. TRS1 och TRS2 ca 1 Vrms balanserat, TRS3 och TRS4 tysta. Väntar på WCLK.\n", TONE_SAMPLES, FS);
+#endif
     fflush(stdout);
 
     start_clock(clk_i2s);
@@ -261,42 +157,24 @@ static void i2s_dac(streaming chanend c_audio, chanend c_powered, chanend c_read
     }
 
     while (1) {
-        c_audio :> pair1;
-        c_audio :> pair2;
-        c_audio :> pair3;
-        c_audio :> pair4;
-        write_i2s_pairs(pair1, pair2, pair3, pair4);
+        write_i2s_pairs(tone[n], tone[n], 0, 0);
+        n++;
+        if (n == TONE_SAMPLES)
+            n = 0;
     }
 }
 
-#endif /* SPDIF_LOGIC_ANALYZER */
-
 int main(void)
 {
-#ifdef SPDIF_LOGIC_ANALYZER
-    par {
-        on tile[1]: {
-            p_spdif_mux <: 0b1000;
-            capture_spdif_pin();
-        }
-    }
-#else
-    // streaming chan c_spdif;
-    streaming chan c_audio;
     chan c_powered;
     chan c_ready;
     i2c_master_if i2c[1];
+
     par {
-        // on tile[1]: {
-        //     p_spdif_mux <: 0b1000;
-        //     spdif_rx(c_spdif, p_spdif_rx, clk_spdif, 48000);
-        // }
-        // on tile[1]: forward_spdif(c_spdif, c_audio);
-        on tile[0]: SignalGen(c_audio);
+        on tile[1]: p_spdif_mux <: 0b1000;
         on tile[1]: i2c_master(i2c, 1, p_scl, p_sda, 400);
         on tile[1]: configure_dac(c_powered, c_ready, i2c[0]);
-        on tile[0]: i2s_dac(c_audio, c_powered, c_ready);
+        on tile[0]: i2s_dac(c_powered, c_ready);
     }
-#endif
     return 0;
 }

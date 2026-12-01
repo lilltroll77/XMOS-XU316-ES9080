@@ -65,6 +65,25 @@ static struct i2c_t DACMaster_WriteOnly_reg[]={
 };
 #endif
 
+/* 49.152 MHz on GPIO1 converted to 45.1584 MHz (ESS Table 11: Ni=54,
+   FBDIV=0x0528F5, No=2). Register 202 is written first, register 194 last.
+   The bypass table above stays for the 48 kHz family. */
+static struct i2c_t DACMaster_Pll44k1_reg[]={
+        {202, 0xC8},
+        {192, 0x03}, // GPIO1 pad input, invert CLKHV
+        {193, 0x5B}, // PLL on, 1.7 V, PLL input is MCLK, clocks enabled
+        {196, 0x43},
+        {197, 0xF5}, // FBDIV 0x0528F5, least significant byte first
+        {198, 0x28},
+        {199, 0x05},
+        {200, 0x6D}, // LOAD=1, Ni=54
+        {201, 0x08}, // No=2
+        {202, 0xC8}, // PDB and LOW_BW, same as the first write
+        {203, 0x30},
+        {195, 0xFF},
+        {194, 0x05}, // AUTO_LOCK_EN and VREF_HOLD
+};
+
 #define GAIN 2
 
 enum DAC_e {CLOCK_ENABLE , SYS_MODE_CONFIG , DAC_CONFIG , MASTER_CLOCK_CONFIG};
@@ -261,22 +280,28 @@ void init_DACSlave(client i2c_master_if i2c_if , enum FS_e fs ){
     }
 }
 
-void init_DACMaster(client i2c_master_if i2c_if , enum FS_e fs ){
+void init_DACMaster(client i2c_master_if i2c_if , enum FS_e fs , int pll_44k1 ){
     //This sets the MCLK/FS rate
+    /* Reg 3 is MCLK/fs. Reg 4 is BCK/WS. The I2S master example writes the same
+       code to both, so a 64-BCLK frame stays an I2S frame at every rate. */
     switch(fs){
     case FS64:
         break;
     case FS128:
         DACMaster_ReadWrite_reg[2].data = 0; //128FS Eg, 49.152MHz/384kHz
+        DACMaster_ReadWrite_reg[3].data = 0;
         break;
     case FS256:
         DACMaster_ReadWrite_reg[2].data = 0x01; //256FS Eg, 49.152MHz/192kHz
+        DACMaster_ReadWrite_reg[3].data = 0x01;
         break;
     case FS512:
         DACMaster_ReadWrite_reg[2].data = 0x03; //512FS Eg, 49.152MHz/96kHz
+        DACMaster_ReadWrite_reg[3].data = 0x03;
         break;
     case FS1024:
         DACMaster_ReadWrite_reg[2].data = 0x07; //1024FS Eg, 49.152MHz/48kHz
+        DACMaster_ReadWrite_reg[3].data = 0x07;
         break;
     default:
         printf("Error FS\n");
@@ -286,9 +311,17 @@ void init_DACMaster(client i2c_master_if i2c_if , enum FS_e fs ){
     int count =0;
     struct i2c_t *DAC;
 
-    for(int i=0 ; i < (sizeof(DACMaster_MclkDirect_reg)/sizeof(struct i2c_t)) ; i++){
-        DAC = &DACMaster_MclkDirect_reg[i];
-        check(i2c_if.write_reg( 0x98>>1   , DAC->reg , DAC->data) , DAC->reg, DAC->data, count);
+    if (pll_44k1) {
+        printf("ES9080 PLL: 49.152 MHz till 45.1584 MHz\n");
+        for(int i=0 ; i < (sizeof(DACMaster_Pll44k1_reg)/sizeof(struct i2c_t)) ; i++){
+            DAC = &DACMaster_Pll44k1_reg[i];
+            check(i2c_if.write_reg( 0x98>>1   , DAC->reg , DAC->data) , DAC->reg, DAC->data, count);
+        }
+    } else {
+        for(int i=0 ; i < (sizeof(DACMaster_MclkDirect_reg)/sizeof(struct i2c_t)) ; i++){
+            DAC = &DACMaster_MclkDirect_reg[i];
+            check(i2c_if.write_reg( 0x98>>1   , DAC->reg , DAC->data) , DAC->reg, DAC->data, count);
+        }
     }
 
     for(int i=0 ; i < (sizeof(DACMaster_ReadWrite_reg)/sizeof(struct i2c_t)) ; i++){

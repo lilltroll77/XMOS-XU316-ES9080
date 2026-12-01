@@ -40,7 +40,7 @@ struct systemConfig_t{
 enum FS_e{FS64, FS128 , FS256 , FS512 , FS1024};
 
 
-void init_DACMaster(client i2c_master_if i2c_if , enum FS_e fs );
+void init_DACMaster(client i2c_master_if i2c_if , enum FS_e fs , int pll_44k1 );
 void init_DACSlave( client i2c_master_if i2c_if , enum FS_e fs );
 
 #endif /* INIT_DAC_H_ */
