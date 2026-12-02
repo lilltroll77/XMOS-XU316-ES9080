@@ -6,11 +6,11 @@
 #include <xs1.h>
 #include <math.h>
 #include "init_DAC.h"
+#include "init_ADC.h"
 #include "audio_fs.h"
 
 
 
-#define FS 88200
 
 /* Divider is MCLK/fs. The 44.1 family uses the same codes after the PLL
    has made the system clock 45.1584 MHz. */
@@ -67,32 +67,37 @@ on tile[0]: port p_dac_bclk = PORT_DAC_BCLK;
 on tile[0]: clock clk_i2s = XS1_CLKBLK_1;
 on tile[0]: in port p_wclk = PORT_DAC_WCLK;
 on tile[0]: out buffered port:32 p_dac_data[4] = {PORT_DAC_DATA0, PORT_DAC_DATA1, PORT_DAC_DATA2, PORT_DAC_DATA3};
+on tile[0]: in buffered port:32 p_adc_data = PORT_ADC_DATA;
 
 static void configure_dac(chanend c_powered, chanend c_ready, client i2c_master_if i2c)
 {
     int ready;
+    int adc_ok;
     c_powered :> ready;
     init_DACMaster(i2c, DAC_MCLK_FS, DAC_USE_PLL);
-    c_ready <: 1;
+    adc_ok = init_ADC_slave_384(i2c);
+    c_ready <: adc_ok;
 }
 
 /* Adjacent pins share a TRS jack. Reg 107 = 0xCC inverts CH3, CH4, CH7 and CH8.
-   Slot 0 is CH1, CH3, CH5, CH7. Slot 1 is CH2, CH4, CH6, CH8. */
-static void write_i2s_pairs(int32_t trs1, int32_t trs2, int32_t trs3, int32_t trs4)
+   Slot 0 is TRS1 on DATA0/1 and TRS2 on DATA2/3.
+   Slot 1 is TRS4 on DATA0/1 and TRS3 on DATA2/3. */
+static void write_i2s_slot(int32_t data01, int32_t data23)
 {
-    unsigned t1 = bitrev((unsigned)trs1) & 0xFFFFFF;
-    unsigned t2 = bitrev((unsigned)trs2) & 0xFFFFFF;
-    unsigned t3 = bitrev((unsigned)trs3) & 0xFFFFFF;
-    unsigned t4 = bitrev((unsigned)trs4) & 0xFFFFFF;
+    unsigned a = bitrev((unsigned)data01) & 0xFFFFFF;
+    unsigned b = bitrev((unsigned)data23) & 0xFFFFFF;
 
-    p_dac_data[0] <: t1;
-    p_dac_data[1] <: t1;
-    p_dac_data[2] <: t2;
-    p_dac_data[3] <: t2;
-    p_dac_data[0] <: t4;
-    p_dac_data[1] <: t4;
-    p_dac_data[2] <: t3;
-    p_dac_data[3] <: t3;
+    p_dac_data[0] <: a;
+    p_dac_data[1] <: a;
+    p_dac_data[2] <: b;
+    p_dac_data[3] <: b;
+}
+
+/* 24-bit I2S word in a 32-bit slot. The port shifts the first received bit
+   into bit 0, so bitrev puts the MSB back in bit 31. */
+static int32_t i2s_sample(unsigned raw)
+{
+    return (int32_t)(bitrev(raw) & 0xFFFFFF00);
 }
 
 /* ES9080 is I2S master (reg 77 = 0x10). XMOS is the slave on the four data lines.
@@ -100,9 +105,11 @@ static void write_i2s_pairs(int32_t trs1, int32_t trs2, int32_t trs3, int32_t tr
 static void i2s_dac(chanend c_powered, chanend c_ready)
 {
     unsigned i;
-    int ready;
+    int adc_ok;
     unsigned t;
-    unsigned n = 0;
+    unsigned n;
+    int32_t adc_ch1;
+    int32_t adc_ch2;
     const double two_pi = 6.28318530717958647692;
     /* -12 dB. 0 dBFS differential is about 4 Vrms, so this is about 1 Vrms. */
     const double amplitude = 8388607.0 / 4.0;
@@ -123,15 +130,17 @@ static void i2s_dac(chanend c_powered, chanend c_ready)
 
     configure_clock_src(clk_i2s, p_dac_bclk);
     configure_in_port(p_wclk, clk_i2s);
+    configure_in_port(p_adc_data, clk_i2s);
     for (i = 0; i < 4; i++) {
         configure_out_port(p_dac_data[i], clk_i2s, 0);
     }
     clearbuf(p_wclk);
+    clearbuf(p_adc_data);
 
     c_powered <: 1;
-    c_ready :> ready;
+    c_ready :> adc_ok;
 
-    /* sin() in double is about 27 us on this tile. A 96 kHz slot is 10.4 us,
+    /* sin() in double is about 27 us on this tile. A 384 kHz slot is 1.3 us,
        so the call cannot sit in the sample loop. One exact period is enough. */
     for (i = 0; i < TONE_SAMPLES; i++) {
         double y = sin(two_pi * (double)i * 1000.0 / (double)FS) * amplitude;
@@ -139,11 +148,10 @@ static void i2s_dac(chanend c_powered, chanend c_ready)
         tone[i] = q << 8;
     }
 
-#if DAC_USE_PLL
-    printf("1 kHz sin(), %d sampel, %d Hz. PLL 49.152 MHz till 45.1584 MHz. TRS1 och TRS2 ca 1 Vrms balanserat, TRS3 och TRS4 tysta. Väntar på WCLK.\n", TONE_SAMPLES, FS);
-#else
-    printf("1 kHz sin(), %d sampel, %d Hz. TRS1 och TRS2 ca 1 Vrms balanserat, TRS3 och TRS4 tysta. Väntar på WCLK.\n", TONE_SAMPLES, FS);
-#endif
+    if (adc_ok)
+        printf("1 kHz sin() på TRS1 och TRS2. ADC kanal 1 på TRS3, kanal 2 på TRS4. PGA +30 dB. %d Hz. Väntar på WCLK.\n", FS);
+    else
+        printf("1 kHz sin() på TRS1 och TRS2. ADC svarade inte, TRS3 och TRS4 tysta. %d Hz. Väntar på WCLK.\n", FS);
     fflush(stdout);
 
     start_clock(clk_i2s);
@@ -155,12 +163,25 @@ static void i2s_dac(chanend c_powered, chanend c_ready)
     for (i = 0; i < 4; i++) {
         asm("setpt res[%0] , %1 " :: "r"(p_dac_data[i]), "r"(t));
     }
+    asm("setpt res[%0] , %1 " :: "r"(p_adc_data), "r"(t));
+
+    write_i2s_slot(tone[0], tone[0]);
+    write_i2s_slot(0, 0);
+    n = 1;
+    adc_ch2 = 0;
 
     while (1) {
-        write_i2s_pairs(tone[n], tone[n], 0, 0);
-        n++;
+        unsigned raw0;
+        unsigned raw1;
+        p_adc_data :> raw0;
+        adc_ch1 = adc_ok ? i2s_sample(raw0) : 0;
         if (n == TONE_SAMPLES)
             n = 0;
+        write_i2s_slot(tone[n], tone[n]);
+        write_i2s_slot(adc_ch2, adc_ch1);
+        p_adc_data :> raw1;
+        adc_ch2 = adc_ok ? i2s_sample(raw1) : 0;
+        n++;
     }
 }
 
