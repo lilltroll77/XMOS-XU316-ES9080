@@ -4,10 +4,11 @@
 #include <timer.h>
 #include <xclib.h>
 #include <xs1.h>
-#include <math.h>
 #include "init_DAC.h"
 #include "init_ADC.h"
 #include "audio_fs.h"
+#include "eq.h"
+#include "filters.h"
 
 
 
@@ -38,23 +39,6 @@
 #else
 #error FS must be 44100, 48000, 88200, 96000, 176400, 192000 or 384000
 #endif
-
-/* One exact repeat of 1 kHz. 44100 and 88200 need 10 ms (441 samples). */
-#if (FS == 44100) || (FS == 88200)
-#define TONE_SAMPLES 441
-#elif FS == 176400
-#define TONE_SAMPLES 882
-#elif FS == 48000
-#define TONE_SAMPLES 48
-#elif FS == 96000
-#define TONE_SAMPLES 96
-#elif FS == 192000
-#define TONE_SAMPLES 192
-#elif FS == 384000
-#define TONE_SAMPLES 384
-#endif
-
-static int32_t tone[TONE_SAMPLES];
 
 on tile[1]: out port p_spdif_mux = PORT_SPDIF_MUX;
 on tile[1]: port p_scl = PORT_SCL;
@@ -101,18 +85,16 @@ static int32_t i2s_sample(unsigned raw)
 }
 
 /* ES9080 is I2S master (reg 77 = 0x10). XMOS is the slave on the four data lines.
-   1 kHz on TRS1 and TRS2. S/PDIF and ASRC are not started. */
-static void i2s_dac(chanend c_powered, chanend c_ready)
+   ADC channel 1 goes through three notch SOS and out on every TRS.
+   S/PDIF and ASRC are not started. */
+static void i2s_dac(chanend c_powered, chanend c_ready, chanend c_coef_ready,
+                    streaming chanend c_eq_in, streaming chanend c_eq_out)
 {
     unsigned i;
     int adc_ok;
     unsigned t;
-    unsigned n;
     int32_t adc_ch1;
-    int32_t adc_ch2;
-    const double two_pi = 6.28318530717958647692;
-    /* -12 dB. 0 dBFS differential is about 4 Vrms, so this is about 1 Vrms. */
-    const double amplitude = 8388607.0 / 4.0;
+    int32_t filtered;
 
     printf("Hello World!\n");
     fflush(stdout);
@@ -140,19 +122,14 @@ static void i2s_dac(chanend c_powered, chanend c_ready)
     c_powered <: 1;
     c_ready :> adc_ok;
 
-    /* sin() in double is about 27 us on this tile. A 384 kHz slot is 1.3 us,
-       so the call cannot sit in the sample loop. One exact period is enough. */
-    for (i = 0; i < TONE_SAMPLES; i++) {
-        double y = sin(two_pi * (double)i * 1000.0 / (double)FS) * amplitude;
-        int q = (int)(y + (y < 0.0 ? -0.5 : 0.5));
-        tone[i] = q << 8;
-    }
-
     if (adc_ok)
-        printf("1 kHz sin() på TRS1 och TRS2. ADC kanal 1 på TRS3, kanal 2 på TRS4. PGA +30 dB. %d Hz. Väntar på WCLK.\n", FS);
+        printf("Notch 25, 50 and 75 Hz, Q=30, three SOS on TRS1, TRS2, TRS3 and TRS4. ADC channel 1 in. PGA +30 dB. %d Hz. Waiting for WCLK.\n", FS);
     else
-        printf("1 kHz sin() på TRS1 och TRS2. ADC svarade inte, TRS3 och TRS4 tysta. %d Hz. Väntar på WCLK.\n", FS);
+        printf("Notch silent. ADC did not answer. %d Hz. Waiting for WCLK.\n", FS);
     fflush(stdout);
+
+    /* EQ has stored all three sections before the ports run. */
+    c_coef_ready :> int ready_coef;
 
     start_clock(clk_i2s);
     /* Rising WS + 97 BCLK matches lib_i2s (falling edge + 65).
@@ -165,23 +142,49 @@ static void i2s_dac(chanend c_powered, chanend c_ready)
     }
     asm("setpt res[%0] , %1 " :: "r"(p_adc_data), "r"(t));
 
-    write_i2s_slot(tone[0], tone[0]);
     write_i2s_slot(0, 0);
-    n = 1;
-    adc_ch2 = 0;
+    write_i2s_slot(0, 0);
 
     while (1) {
         unsigned raw0;
         unsigned raw1;
         p_adc_data :> raw0;
         adc_ch1 = adc_ok ? i2s_sample(raw0) : 0;
-        if (n == TONE_SAMPLES)
-            n = 0;
-        write_i2s_slot(tone[n], tone[n]);
-        write_i2s_slot(adc_ch2, adc_ch1);
+        c_eq_in <: adc_ch1;
+        c_eq_out :> filtered;
+        write_i2s_slot(filtered, filtered);
+        write_i2s_slot(filtered, filtered);
         p_adc_data :> raw1;
-        adc_ch2 = adc_ok ? i2s_sample(raw1) : 0;
-        n++;
+    }
+}
+
+/* RBJ notches. Bandwidth between the -3 dB points is about fc/Q.
+   Q=30 keeps 25, 50 and 75 Hz apart at 384 kHz. */
+#define NOTCH_Q 30.0
+
+static void send_notches(chanend c_coef, chanend c_coef_ready)
+{
+    EQ_section_t section;
+    struct SOS_t coef;
+    const double fc[3] = {25.0, 50.0, 75.0};
+    unsigned i;
+    timer t;
+    unsigned now;
+
+    section.type = Notch;
+    section.Q = NOTCH_Q;
+    section.Gain = 0.0;
+    for (i = 0; i < 3; i++) {
+        section.Fc = fc[i];
+        calcFilt(section, FS, coef);
+        sendCoef(c_coef, i, 3, coef);
+    }
+    c_coef_ready <: 1;
+
+    /* Stay paused so the coef chanend is not closed under EQ. */
+    while (1) {
+        t :> now;
+        t when timerafter(now + 100000000) :> now;
     }
 }
 
@@ -189,13 +192,32 @@ int main(void)
 {
     chan c_powered;
     chan c_ready;
+    chan c_coef;
+    chan c_coef_ready;
+    streaming chan c_eq_in;
+    streaming chan c_eq_out;
     i2c_master_if i2c[1];
 
-    par {
-        on tile[1]: p_spdif_mux <: 0b1000;
-        on tile[1]: i2c_master(i2c, 1, p_scl, p_sda, 400);
-        on tile[1]: configure_dac(c_powered, c_ready, i2c[0]);
-        on tile[0]: i2s_dac(c_powered, c_ready);
+    
+    par {   
+
+        on tile[0]:
+            par{
+                EQ(c_eq_in, c_eq_out, c_coef);
+                i2s_dac(c_powered, c_ready, c_coef_ready, c_eq_in, c_eq_out);
+                }
+        on tile[1]:{
+            //Initialise
+            p_spdif_mux <: 0b1000;
+            
+            //Loop
+            par{
+                i2c_master(i2c, 1, p_scl, p_sda, 400);
+                configure_dac(c_powered, c_ready, i2c[0]);
+                send_notches(c_coef, c_coef_ready);
+                }
+        }
+        
     }
     return 0;
 }

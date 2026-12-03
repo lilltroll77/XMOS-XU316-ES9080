@@ -82,14 +82,14 @@ int init_ADC_slave_384(client i2c_master_if i2c)
         delay_milliseconds(2);
     }
     if (result != I2C_REGOP_SUCCESS) {
-        printf("ES9826 0x40 no ACK. PLL från BCK låste inte.\n");
+        printf("ES9826 0x40 no ACK. PLL from BCK did not lock.\n");
         fflush(stdout);
         return 0;
     }
     if (id == 0x8A)
         printf("ES9826 chip ID reg 225 = 0x8A\n");
     else
-        printf("ES9826 chip ID reg 225 = 0x%02x, vantat 0x8A\n", id);
+        printf("ES9826 chip ID reg 225 = 0x%02x, expected 0x8A\n", id);
 
     check(i2c.write_reg(rw7, 4, 0x00), 4, 0x00, count);
     /* SELECT_ADC_NUM = 0 divides the 49.152 MHz PLL clock by 1. */

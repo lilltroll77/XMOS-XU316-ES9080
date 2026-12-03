@@ -249,7 +249,7 @@ def main():
     words, sample_hz, msb_header = load_words(path)
     print(f"words {len(words)} sample_hz {sample_hz} header_msb_oldest {msb_header}")
     if len(words) < 16:
-        print("Ingen fångst att analysera.")
+        print("No capture to analyze.")
         return 1
 
     bits = unpack(words, True, 0)
@@ -272,7 +272,7 @@ def main():
     pairs = best["pairs"]
     print(f"stereo pairs {len(pairs)}")
     if len(pairs) < 8 or best["hits"] < 8:
-        print("För få preamblar. Signalen ser inte ut som S/PDIF i den här fångsten.")
+        print("Too few preambles. The signal does not look like S/PDIF in this capture.")
         show = run_lengths(unpack(words, True, 0))[:12]
         print("first runs", show)
         return 0

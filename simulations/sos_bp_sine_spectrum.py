@@ -89,17 +89,17 @@ def save_plot(freq, db_off, db_on, path):
     spans = ((0.0, 200.0), (20.0, 30.0))
     for axis, (lo, hi) in zip(axes, spans):
         keep = (freq >= lo) & (freq <= hi)
-        axis.plot(freq[keep], db_off[keep], color="#9c2f2f", linewidth=0.8, label="Utan dither")
-        axis.plot(freq[keep], db_on[keep], color="#1f4e79", linewidth=0.8, label="RPDF ±0,5 LSB")
+        axis.plot(freq[keep], db_off[keep], color="#9c2f2f", linewidth=0.8, label="No dither")
+        axis.plot(freq[keep], db_on[keep], color="#1f4e79", linewidth=0.8, label="RPDF ±0.5 LSB")
         axis.set_xlim(lo, hi)
         axis.set_ylim(-200.0, -110.0)
         axis.set_ylabel("dBFS")
         axis.grid(True, color="#dddddd", linewidth=0.6)
         axis.legend(loc="upper right", frameon=False)
-    axes[1].set_xlabel("Frekvens (Hz)")
+    axes[1].set_xlabel("Frequency (Hz)")
     fig.suptitle(
-        f"Fel mot referensen, 25 Hz sinus efter {SETTLE_PERIODS / F_SINE:.0f} s insvängning, "
-        f"FFT {FFT_PERIODS} perioder, Δf = {F_SINE / FFT_PERIODS:.1f} Hz, utan fönster"
+        f"Error against the reference, 25 Hz sine after {SETTLE_PERIODS / F_SINE:.0f} s settling, "
+        f"FFT {FFT_PERIODS} periods, df = {F_SINE / FFT_PERIODS:.1f} Hz, no window"
     )
     fig.savefig(path, dpi=140)
     plt.close(fig)
@@ -135,7 +135,7 @@ def main():
     print(f"wrote {out}")
     print(f"N = {n_fft}, df = {F_SINE / FFT_PERIODS:.3f} Hz, settle = {n_settle / FS:.1f} s")
     print(f"reference 25 Hz {level(db_ref, 25):.2f} dBFS, 50 Hz {level(db_ref, 50):.1f} dBFS")
-    for name, db in (("utan", db_off), ("RPDF", db_on)):
+    for name, db in (("no dither", db_off), ("RPDF", db_on)):
         print(name)
         for hz in (0, 25, 50, 75, 100, 125, 150, 175, 225):
             print(f"  {hz:6.1f} Hz  {level(db, hz):7.2f} dBFS")
@@ -144,7 +144,7 @@ def main():
             for hz, val in top_bins(freq, db, 8, 200.0)
             if abs(hz / F_SINE - round(hz / F_SINE)) > 1e-6
         ]
-        print("  starkaste vid sidan av 25 Hz-harmoniska:")
+        print("  strongest bins beside the 25 Hz harmonics:")
         for hz, val in others[:6]:
             print(f"    {hz:8.2f} Hz  {val:7.2f} dBFS")
 

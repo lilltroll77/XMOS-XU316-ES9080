@@ -106,7 +106,7 @@ def run_filters(codes):
 def q274_error_bits(reference, narrow):
     """Signed log2 of the error, measured in Q27.4 LSBs.
 
-    One Q27.4 LSB is 16 q31 codes. An error of one LSB is 0 bitar, and an
+    One Q27.4 LSB is 16 q31 codes. An error of one LSB is 0 bits, and an
     error below that is drawn as 0.
     """
     lsb = (reference - narrow) / 16.0
@@ -125,9 +125,9 @@ def save_plot(time, reference, error_bits, path):
         axis.grid(True, color="#dddddd", linewidth=0.6)
         axis.set_xlim(0.0, time[-1])
 
-    axes[0].set_ylabel("Referens")
-    axes[1].set_ylabel("Fel (bitar, Q27.4)")
-    axes[1].set_xlabel("Tid (s)")
+    axes[0].set_ylabel("Reference")
+    axes[1].set_ylabel("Error (bits, Q27.4)")
+    axes[1].set_xlabel("Time (s)")
     axes[0].annotate(
         "25 Hz",
         xy=(t_fc, 0.92),
@@ -164,7 +164,7 @@ def main():
     print(f"wrote {out}")
     print(f"reference rms {20 * np.log10(rms_ref / full_scale_rms):.2f} dBFS")
     print(f"error rms {20 * np.log10(rms_err / full_scale_rms):.2f} dBFS")
-    print(f"error peak {np.log2(peak_lsb):.2f} bitar at t={time[peak_index]:.4f} s ({peak_lsb:.1f} Q27.4 LSB)")
+    print(f"error peak {np.log2(peak_lsb):.2f} bits at t={time[peak_index]:.4f} s ({peak_lsb:.1f} Q27.4 LSB)")
 
 
 if __name__ == "__main__":

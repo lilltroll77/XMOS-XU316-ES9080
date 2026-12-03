@@ -312,7 +312,7 @@ void init_DACMaster(client i2c_master_if i2c_if , enum FS_e fs , int pll_44k1 ){
     struct i2c_t *DAC;
 
     if (pll_44k1) {
-        printf("ES9080 PLL: 49.152 MHz till 45.1584 MHz\n");
+        printf("ES9080 PLL: 49.152 MHz to 45.1584 MHz\n");
         for(int i=0 ; i < (sizeof(DACMaster_Pll44k1_reg)/sizeof(struct i2c_t)) ; i++){
             DAC = &DACMaster_Pll44k1_reg[i];
             check(i2c_if.write_reg( 0x98>>1   , DAC->reg , DAC->data) , DAC->reg, DAC->data, count);
