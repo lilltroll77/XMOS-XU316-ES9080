@@ -8,6 +8,7 @@
 #include "init_ADC.h"
 #include "audio_fs.h"
 #include "eq.h"
+#include "DCF.h"
 #include "filters.h"
 
 
