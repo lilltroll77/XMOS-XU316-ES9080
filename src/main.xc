@@ -165,13 +165,21 @@ unsafe static void play(volatile stereo_channel_t * unsafe stereo)
 {
     unsigned phase384 = 0;
     unsigned adc;
+    unsigned slot_tail = 0;
     const unsigned inc384 = 11184811;
-
+    /* Each I2S slot is 32 bits, the ADC sample is the first 24.
+       partin(24) returns 8 BCLK before the slot ends, which is when
+       the following port write has to be posted. partin(8) then
+       throws away the padding so the next slot stays aligned. */
     while (1) {
-        //p_adc_data :> adc;
         write_i2s_slot(stereo->left, stereo->right);
-        //p_adc_data :> adc;
+        if (slot_tail)
+            partin(p_adc_data, 8);
+        slot_tail = 1;
+        adc = partin(p_adc_data, 24) << 8;
         write_i2s_slot(adc, (int32_t)phase384);
+        partin(p_adc_data, 8);
+        partin(p_adc_data, 24);
         phase384 += inc384;
         }
 }
