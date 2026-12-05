@@ -6,6 +6,7 @@
  */
 #include "i2c.h"
 #include <stdio.h>
+#include "no_stdio.h"
 
 void check(i2c_regop_res_t report , uint8_t reg , uint8_t data , int &count){
     if(report!= I2C_REGOP_SUCCESS){

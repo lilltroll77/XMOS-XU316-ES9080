@@ -7,6 +7,7 @@
 
 #include "init_DAC.h"
 #include <stdio.h>
+#include "no_stdio.h"
 
 void check(i2c_regop_res_t report , uint8_t reg , uint8_t data , int &count);
 
@@ -260,7 +261,7 @@ static struct i2c_t DACMaster_ReadWrite_reg[]={
         {  0 , 0x02} // turn on Amps
 };
 
-void init_DACSlave(client i2c_master_if i2c_if , enum FS_e fs ){
+int init_DACSlave(client i2c_master_if i2c_if , enum FS_e fs ){
     int count =0;
     struct i2c_t *DAC;
 
@@ -273,35 +274,34 @@ void init_DACSlave(client i2c_master_if i2c_if , enum FS_e fs ){
         DAC = &DACSlave_ReadWrite_reg[i];
         check(i2c_if.write_reg( 0x90>>1   , DAC->reg , DAC->data) , DAC->reg, DAC->data, count);
     }
-    if(count<0)
+    if(count<0){
         printf(" DAC write failed \n");
-    else{
-        printf("%d DAC reg. written over i2c with success!\n", count);
+        return 0;
     }
+    printf("%d DAC reg. written over i2c with success!\n", count);
+    return 1;   
+    
 }
 
-void init_DACMaster(client i2c_master_if i2c_if , enum FS_e fs , int pll_44k1 ){
+int init_DACMaster(client i2c_master_if i2c_if , enum FS_e fs , int pll_44k1 ){
     //This sets the MCLK/FS rate
-    /* Reg 3 is MCLK/fs. Reg 4 is BCK/WS. The I2S master example writes the same
-       code to both, so a 64-BCLK frame stays an I2S frame at every rate. */
+    /* Reg 3 is MCLK/fs. Reg 4 is BCK/WS and stays 0x07: 64 BCLK per frame,
+       32 bits per slot. Copying the MCLK code into reg 4 made a 128-BCLK
+       frame at 384 kHz, and the sign bit no longer landed on the I2S MSB. */
     switch(fs){
     case FS64:
         break;
     case FS128:
         DACMaster_ReadWrite_reg[2].data = 0; //128FS Eg, 49.152MHz/384kHz
-        DACMaster_ReadWrite_reg[3].data = 0;
         break;
     case FS256:
         DACMaster_ReadWrite_reg[2].data = 0x01; //256FS Eg, 49.152MHz/192kHz
-        DACMaster_ReadWrite_reg[3].data = 0x01;
         break;
     case FS512:
         DACMaster_ReadWrite_reg[2].data = 0x03; //512FS Eg, 49.152MHz/96kHz
-        DACMaster_ReadWrite_reg[3].data = 0x03;
         break;
     case FS1024:
         DACMaster_ReadWrite_reg[2].data = 0x07; //1024FS Eg, 49.152MHz/48kHz
-        DACMaster_ReadWrite_reg[3].data = 0x07;
         break;
     default:
         printf("Error FS\n");
@@ -332,12 +332,10 @@ void init_DACMaster(client i2c_master_if i2c_if , enum FS_e fs , int pll_44k1 ){
 
     //check(i2c_if.write_reg8_data16( device_addr   , reg , DAC->data) , reg, count);
 
-
-    if(count<0)
+    if(count < 0)
         printf(" DAC write failed \n");
-    else{
-        printf("%d DAC reg. written over i2c with success!\n", count);
-    }
+    else
+        printf("%d DAC reg. written over i2c with success. 0 failed\n", count);
 
     i2c_regop_res_t result;
     uint8_t data = i2c_if.read_reg(0x90>>1 , 225 , result ) ;
@@ -346,7 +344,10 @@ void init_DACMaster(client i2c_master_if i2c_if , enum FS_e fs , int pll_44k1 ){
     else{
          printf("WARNING: Chip ID does not have the expected value: %u\n", data);
     }
-    fflush(stdout);
+    if(data == 0x67 && count >= 0)
+        return 1;
+    else
+        return 0;
 
 }
 

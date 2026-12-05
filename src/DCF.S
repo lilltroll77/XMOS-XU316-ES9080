@@ -85,7 +85,7 @@ FUNCTION_NAME:
 	stw r3  , dp[ADC_P]
 	ldw r11 , cp[_GAIN]
 	stw r11 , dp[GAIN]
-	ldc r11 , 96
+	ldc r11 , 97
 	add r11 , r4 , r11
 	setpt res[r3] , r11
 	ldc   SHIFTreg, SHIFT
@@ -136,6 +136,10 @@ SampleEvenInCurrent:
 	mov BANK_F , FBANKS
 	ldw r11 , dp[ADC_P]
 	in  r6 , res[r11]
+	bitrev r6 , r6
+	mkmsk r7 , 24
+	shl r7 , r7 , 8
+	and r6 , r6 , r7
 
 //Switch X1 with X2 and Y1 with Y2 for all load but not for store
 SampleEvenLoop_G:
@@ -199,11 +203,16 @@ SampleEvenLoop_F:
 	{ldw r9 , dp[G_OUT]   		; mov BANK_F , FBANKS }
 	{add r6 , r6 , r9			; ldw r11 , dp[CH_I2S]}
 	{out res[r11] , r6			; ldaw sp , dp[OFFSET] }
-
+	ldw r8 , dp[ADC_P]
+	in  r8 , res[r8]
 
 SampleOddInCurrent:
 	ldw r11 , dp[ADC_P]
 	in  r6 , res[r11]
+	bitrev r6 , r6
+	mkmsk r7 , 24
+	shl r7 , r7 , 8
+	and r6 , r6 , r7
 SampleOddLoop_G:
 //Switch X1 with X2 and Y1 with Y2 for all store but not for load
 	ldw LO , sp[REM]
@@ -265,6 +274,8 @@ SampleOddLoop_F:
 	{ldw r9 , dp[G_OUT]         ; mov BANK_F , FBANKS }
 	{add r6 , r6 , r9			; ldw r11 , dp[CH_I2S]}
 	{out res[r11] , r6			; ldaw sp , dp[OFFSET] }
+	ldw r8 , dp[ADC_P]
+	in  r8 , res[r8]
 	bu SETSTATUSREG
 
 

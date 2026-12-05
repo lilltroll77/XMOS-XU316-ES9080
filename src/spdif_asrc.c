@@ -5,19 +5,14 @@
 #include "asynchronous_fifo.h"
 #include "asrc_timestamp_interpolation.h"
 #include "spdif_asrc.h"
-#include "audio_fs.h"
 
 #define N_CHANNELS     2
 #define N_IN_FRAMES    4
-/* 100 MHz reference ticks per sample. The library call wants ticks, not Hertz. */
-#if (FS == 96000) || (FS == 96)
-#define ASRC_FS_CODE   FS_CODE_96
-#define INTERP_TICKS   1042
-#else
-/* Not called while main plays the sine generator. */
-#define ASRC_FS_CODE   FS_CODE_48
-#define INTERP_TICKS   2083
-#endif
+/* S/PDIF is 48 kHz. The library stops at 192 kHz, so the DAC loop
+   holds each output sample for two 384 kHz frames. Ticks are 100 MHz. */
+#define ASRC_FS_IN    FS_CODE_48
+#define ASRC_FS_OUT   FS_CODE_192
+#define INTERP_TICKS  521
 /* Deep enough that catching up the 64-frame S/PDIF ring does not latch
    the FIFO's stop_producing flag. Half of this is the locked delay. */
 #define FIFO_DEPTH     256
@@ -56,13 +51,13 @@ void spdif_asrc_init(void)
         ctrl[i].piADCoefs = adfir.iASRCADFIRCoefs;
     }
 
-    nominal = asrc_init(ASRC_FS_CODE, ASRC_FS_CODE, ctrl, N_CHANNELS, N_IN_FRAMES, OFF);
+    nominal = asrc_init(ASRC_FS_IN, ASRC_FS_OUT, ctrl, N_CHANNELS, N_IN_FRAMES, OFF);
     ideal_fs_ratio = (int32_t)((nominal + ((uint64_t)1 << 31)) >> 32);
     fs_ratio = nominal;
 
     fifo = (asynchronous_fifo_t *)fifo_storage;
     asynchronous_fifo_init(fifo, N_CHANNELS, FIFO_DEPTH);
-    asynchronous_fifo_init_PID_fs_codes(fifo, ASRC_FS_CODE, ASRC_FS_CODE);
+    asynchronous_fifo_init_PID_fs_codes(fifo, ASRC_FS_IN, ASRC_FS_OUT);
 }
 
 void spdif_asrc_input(int32_t left, int32_t right, int32_t timestamp)

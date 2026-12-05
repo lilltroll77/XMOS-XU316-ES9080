@@ -1,5 +1,7 @@
 #include <platform.h>
 #include <stdio.h>
+#include "no_stdio.h"
+#include <stdlib.h>
 #include <stdint.h>
 #include <timer.h>
 #include <xclib.h>
@@ -7,9 +9,18 @@
 #include "init_DAC.h"
 #include "init_ADC.h"
 #include "audio_fs.h"
-#include "eq.h"
-#include "DCF.h"
-#include "filters.h"
+#include <spdif.h>
+#include "spdif_ring.h"
+#include <xscope.h>
+
+/* printf then uses the xLINK to the XTAG4. JTAG stdio would halt every
+   logical core on the tile, including the I2S port loop. */
+void xscope_user_init(void)
+{
+    xscope_config_io(XSCOPE_IO_BASIC);
+    /* Drop a probe sample rather than stall audio_rx, which would stall spdif_rx. */
+    xscope_mode_lossy();
+}
 
 
 
@@ -42,6 +53,8 @@
 #endif
 
 on tile[1]: out port p_spdif_mux = PORT_SPDIF_MUX;
+on tile[1]: in port p_spdif_in = PORT_SPDIF_IN;
+on tile[1]: clock clk_spdif = XS1_CLKBLK_1;
 on tile[1]: port p_scl = PORT_SCL;
 on tile[1]: port p_sda = PORT_SDA;
 
@@ -54,20 +67,28 @@ on tile[0]: in port p_wclk = PORT_DAC_WCLK;
 on tile[0]: out buffered port:32 p_dac_data[4] = {PORT_DAC_DATA0, PORT_DAC_DATA1, PORT_DAC_DATA2, PORT_DAC_DATA3};
 on tile[0]: in buffered port:32 p_adc_data = PORT_ADC_DATA;
 
-static void configure_dac(chanend c_powered, chanend c_ready, client i2c_master_if i2c)
+typedef struct {
+    int32_t left;
+    int32_t right;
+} stereo_channel_t;
+
+static void configure_DAC_ADC(chanend c_status, client i2c_master_if i2c)
 {
-    int ready;
-    int adc_ok;
-    c_powered :> ready;
-    init_DACMaster(i2c, DAC_MCLK_FS, DAC_USE_PLL);
-    adc_ok = init_ADC_slave_384(i2c);
-    c_ready <: adc_ok;
+    int ADC_ok;
+    int DAC_ok;
+
+    /* Tile 0 enables the LDO and the DAC, then sends this. I2C before that
+       NACKs, and the inrush is what collapsed the USB supply. */
+    c_status :> int powered;
+    DAC_ok = init_DACMaster(i2c, DAC_MCLK_FS, DAC_USE_PLL);
+    ADC_ok = init_ADC_slave_384(i2c);
+    c_status <: (ADC_ok && DAC_ok);
 }
 
 /* Adjacent pins share a TRS jack. Reg 107 = 0xCC inverts CH3, CH4, CH7 and CH8.
    Slot 0 is TRS1 on DATA0/1 and TRS2 on DATA2/3.
    Slot 1 is TRS4 on DATA0/1 and TRS3 on DATA2/3. */
-static void write_i2s_slot(int32_t data01, int32_t data23)
+static inline void write_i2s_slot(int32_t data01, int32_t data23)
 {
     unsigned a = bitrev((unsigned)data01) & 0xFFFFFF;
     unsigned b = bitrev((unsigned)data23) & 0xFFFFFF;
@@ -78,26 +99,98 @@ static void write_i2s_slot(int32_t data01, int32_t data23)
     p_dac_data[3] <: b;
 }
 
-/* 24-bit I2S word in a 32-bit slot. The port shifts the first received bit
-   into bit 0, so bitrev puts the MSB back in bit 31. */
-static int32_t i2s_sample(unsigned raw)
+/* Pair a left and a right S/PDIF subframe and forward them with a
+   100 MHz timestamp. index 0 is left, index 1 is right. */
+static void spdif_forward(streaming chanend c_rx, streaming chanend c_out)
 {
-    return (int32_t)(bitrev(raw) & 0xFFFFFF00);
+    int32_t sample;
+    size_t index;
+    int32_t left = 0;
+    timer tmr;
+
+    while (1) {
+        select {
+        case spdif_rx_sample(c_rx, sample, index):
+            if (index == 0) {
+                left = SPDIF_RX_EXTRACT_SAMPLE(sample);
+            } else {
+                int ts;
+                tmr :> ts;
+                c_out <: left;
+                c_out <: (int32_t)SPDIF_RX_EXTRACT_SAMPLE(sample);
+                c_out <: ts;
+            }
+            break;
+        }
+    }
 }
 
-/* ES9080 is I2S master (reg 77 = 0x10). XMOS is the slave on the four data lines.
-   ADC channel 1 goes through three notch SOS and out on every TRS.
-   S/PDIF and ASRC are not started. */
-static void i2s_dac(chanend c_powered, chanend c_ready, chanend c_coef_ready,
-                    streaming chanend c_eq_in, streaming chanend c_eq_out)
+static void spdif_collect(streaming chanend c_in)
+{
+    while (1) {
+        int32_t left;
+        int32_t right;
+        int32_t timestamp;
+        c_in :> left;
+        c_in :> right;
+        c_in :> timestamp;
+        spdif_ring_push(left, right, timestamp);
+    }
+}
+
+/* One 48 kHz S/PDIF pair, forwarded unchanged. No ASRC. */
+static void spdif_bypass(streaming chanend c_audio)
+{
+    timer pause;
+
+    while (1) {
+        int32_t left;
+        int32_t right;
+        int32_t timestamp;
+        unsigned now;
+        if (!spdif_ring_pop(left, right, timestamp)) {
+            pause :> now;
+            pause when timerafter(now + 1000) :> void;
+            continue;
+        }
+        c_audio <: left;
+        c_audio <: right;
+    }
+}
+
+/* 384 kHz port service. A waiting S/PDIF pair is taken without waiting.
+   The port write runs on every iteration, so a late pair repeats the last
+   sample instead of stalling the port timer. TRS3 keeps a local 1 kHz saw. */
+unsafe static void play(volatile stereo_channel_t * unsafe stereo)
+{
+    unsigned phase384 = 0;
+    unsigned adc;
+    const unsigned inc384 = 11184811;
+
+    while (1) {
+        //p_adc_data :> adc;
+        write_i2s_slot(stereo->left, stereo->right);
+        //p_adc_data :> adc;
+        write_i2s_slot(adc, (int32_t)phase384);
+        phase384 += inc384;
+        }
+}
+
+/* ES9080 is I2S master at 384 kHz. S/PDIF is 48 kHz and is not waited on.
+   DCF is not started. */
+unsafe static void i2s_dac(chanend c_status, volatile stereo_channel_t * unsafe stereo)
 {
     unsigned i;
     int adc_ok;
     unsigned t;
-    int32_t adc_ch1;
-    int32_t filtered;
 
-    printf("Hello World!\n");
+    printf("\n");
+    printf("============================================================\n");
+    printf("TEST: S/PDIF LOCKED AT 48 kHz. NO RATE HUNT. NO ASRC. NO DCF.\n");
+    printf("Port write runs every frame. A late pair repeats the last sample.\n");
+    printf("TRS1 = left, TRS2 = right, TRS3 = local 1 kHz saw, TRS4 = off.\n");
+    printf("============================================================\n");
+    printf("\n");
     fflush(stdout);
 
     p_ena_e <: 0;
@@ -120,105 +213,106 @@ static void i2s_dac(chanend c_powered, chanend c_ready, chanend c_coef_ready,
     clearbuf(p_wclk);
     clearbuf(p_adc_data);
 
-    c_powered <: 1;
-    c_ready :> adc_ok;
-
-    if (adc_ok)
-        printf("Notch 25, 50 and 75 Hz, Q=30, three SOS on TRS1, TRS2, TRS3 and TRS4. ADC channel 1 in. PGA +30 dB. %d Hz. Waiting for WCLK.\n", FS);
-    else
-        printf("Notch silent. ADC did not answer. %d Hz. Waiting for WCLK.\n", FS);
+    c_status <: 1;
+    c_status :> adc_ok;
+    if(!adc_ok){
+        printf("DAC or ADC did not answer correctly. Exiting...\n");
+        fflush(stdout);
+        exit(1);
+    }
+        
+    start_clock(clk_i2s);
+    printf("\n");
+    printf("============================================================\n");
+    printf("AUDIO START: S/PDIF LOCKED AT 48 kHz. NO RATE HUNT.\n");
+    printf("============================================================\n");
     fflush(stdout);
 
-    /* EQ has stored all three sections before the ports run. */
-    c_coef_ready :> int ready_coef;
-
-    start_clock(clk_i2s);
-    /* Rising WS + 97 BCLK matches lib_i2s (falling edge + 65).
-       96 puts the MSB on the WS edge, one BCLK early. */
+    /* Rising WS + 97 BCLK. One less puts the sign bit early and the
+       positive crest is read as a negative sample. */
     p_wclk when pinseq(0) :> void;
     p_wclk when pinseq(1) :> void @ t;
-    t += 97;
-    for (i = 0; i < 4; i++) {
-        asm("setpt res[%0] , %1 " :: "r"(p_dac_data[i]), "r"(t));
+    {
+        unsigned sample_t = t + 97;
+        for (i = 0; i < 4; i++) {
+            asm("setpt res[%0] , %1 " :: "r"(p_dac_data[i]), "r"(sample_t));
+        }
+        asm("setpt res[%0] , %1 " :: "r"(p_adc_data), "r"(sample_t));
     }
-    asm("setpt res[%0] , %1 " :: "r"(p_adc_data), "r"(t));
-
-    write_i2s_slot(0, 0);
-    write_i2s_slot(0, 0);
-
-    while (1) {
-        unsigned raw0;
-        unsigned raw1;
-        p_adc_data :> raw0;
-        adc_ch1 = adc_ok ? i2s_sample(raw0) : 0;
-        c_eq_in <: adc_ch1;
-        c_eq_out :> filtered;
-        write_i2s_slot(filtered, filtered);
-        write_i2s_slot(filtered, filtered);
-        p_adc_data :> raw1;
-    }
+    play(stereo);
 }
 
-/* RBJ notches. Bandwidth between the -3 dB points is about fc/Q.
-   Q=30 keeps 25, 50 and 75 Hz apart at 384 kHz. */
-#define NOTCH_Q 30.0
-
-static void send_notches(chanend c_coef, chanend c_coef_ready)
+unsafe void audio_rx(streaming chanend c_audio, volatile stereo_channel_t * unsafe stereo  )
 {
-    EQ_section_t section;
-    struct SOS_t coef;
-    const double fc[3] = {25.0, 50.0, 75.0};
-    unsigned i;
-    timer t;
-    unsigned now;
+    unsigned counter = 0;
+    unsigned count_zeros = 0;
+    int32_t left = 0;
 
-    section.type = Notch;
-    section.Q = NOTCH_Q;
-    section.Gain = 0.0;
-    for (i = 0; i < 3; i++) {
-        section.Fc = fc[i];
-        calcFilt(section, FS, coef);
-        sendCoef(c_coef, i, 3, coef);
-    }
-    c_coef_ready <: 1;
-
-    /* Stay paused so the coef chanend is not closed under EQ. */
     while (1) {
-        t :> now;
-        t when timerafter(now + 100000000) :> now;
+        int32_t sample;
+        size_t index;
+        select {
+        case spdif_rx_sample(c_audio, sample, index):
+            /* index 0 is left (preamble X or Z), index 1 is right (Y).
+               spdif_rx puts the preamble in bits 3:0 and the audio in bits 27:4.
+               spdif_rx_sample moves that audio to bits 31:8, which is what
+               write_i2s_slot ships to the DAC. The raw word is never 0. */
+            if (index == 0) {
+                left = sample;
+            } else {
+                stereo->left = left;
+                stereo->right = sample;
+                xscope_int(SPDIF_LEFT, (unsigned)left);
+                xscope_int(SPDIF_RIGHT, (unsigned)sample);
+                if (left == 0 && sample == 0)
+                    count_zeros++;
+                else
+                    count_zeros = 0;
+                counter++;
+                if (counter == 480000) {
+                    printf("10 s S/PDIF 48 kHz. %u zero pairs. left=0x%08x right=0x%08x\n",
+                           count_zeros, (unsigned)left, (unsigned)sample);
+                    fflush(stdout);
+                    counter = 0;
+                    count_zeros = 0;
+                }
+            }
+            break;
+        }
     }
 }
 
 int main(void)
 {
-    chan c_powered;
-    chan c_ready;
-    chan c_coef;
-    chan c_coef_ready;
-    streaming chan c_eq_in;
-    streaming chan c_eq_out;
+   
+    chan c_status;
+    //streaming chan c_spdif_rx;
+    //streaming chan c_spdif_frames;
+    streaming chan c_audio;
     i2c_master_if i2c[1];
 
-    
-    par {   
-
-        on tile[0]:
-            par{
-                EQ(c_eq_in, c_eq_out, c_coef);
-                i2s_dac(c_powered, c_ready, c_coef_ready, c_eq_in, c_eq_out);
-                }
-        on tile[1]:{
-            //Initialise
-            p_spdif_mux <: 0b1000;
-            
-            //Loop
-            par{
-                i2c_master(i2c, 1, p_scl, p_sda, 400);
-                configure_dac(c_powered, c_ready, i2c[0]);
-                send_notches(c_coef, c_coef_ready);
-                }
+    par {
+        on tile[0]: unsafe{
+            stereo_channel_t stereo = { 0, 0 };
+            volatile stereo_channel_t * unsafe ptr = &stereo;
+                par {
+                //spdif_collect(c_spdif_frames);
+                //spdif_bypass(c_audio);
+                audio_rx(c_audio, ptr);
+                i2s_dac(c_status, ptr);
+            }
         }
-        
+        on tile[1]: {
+            p_spdif_mux <: 0b1000; //select S/PDIF input
+            par {
+                i2c_master(i2c, 1, p_scl, p_sda, 400); 
+                configure_DAC_ADC(c_status, i2c[0]); //configure DAC and ADC over I2C
+                spdif_rx(c_audio, p_spdif_in, clk_spdif, 48000);
+                //spdif_forward(c_spdif_rx, c_spdif_frames);
+
+            }
+        }
     }
+
     return 0;
 }

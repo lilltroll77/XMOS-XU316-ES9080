@@ -10,6 +10,7 @@
 
 #include "init_ADC.h"
 #include <stdio.h>
+#include "no_stdio.h"
 #include <timer.h>
 
 void check(i2c_regop_res_t report, uint8_t reg, uint8_t data, int &count);

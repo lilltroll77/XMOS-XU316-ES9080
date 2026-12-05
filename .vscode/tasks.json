@@ -21,6 +21,23 @@
                 "panel": "shared",
                 "focus": true
             }
+        },
+        {
+            "label": "Record audio_rx xSCOPE",
+            "type": "shell",
+            "command": "cmd",
+            "args": [
+                "/c",
+                "call C:\\XMOS\\XTC\\15.3.1\\SetEnv.bat && xrun --xscope --xscope-file \"${workspaceFolder}\\audio_rx.vcd\" --adapter-id F8T2E2RE \"${workspaceFolder}\\bin\\Debug\\hello_world_Debug.xe\""
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "shared",
+                "focus": true
+            }
         }
     ]
 }
