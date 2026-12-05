@@ -224,7 +224,7 @@ unsafe static void i2s_dac(chanend c_status, volatile stereo_channel_t * unsafe 
     start_clock(clk_i2s);
     printf("\n");
     printf("============================================================\n");
-    printf("AUDIO START: S/PDIF LOCKED AT 48 kHz. NO RATE HUNT.\n");
+    printf("AUDIO START: S/PDIF LOCKED AT 48 kHz. NO RATE HUNT. DAC running at %u Hz.\n", FS);
     printf("============================================================\n");
     fflush(stdout);
 

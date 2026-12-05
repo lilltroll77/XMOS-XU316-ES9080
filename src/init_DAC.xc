@@ -285,23 +285,28 @@ int init_DACSlave(client i2c_master_if i2c_if , enum FS_e fs ){
 
 int init_DACMaster(client i2c_master_if i2c_if , enum FS_e fs , int pll_44k1 ){
     //This sets the MCLK/FS rate
-    /* Reg 3 is MCLK/fs. Reg 4 is BCK/WS and stays 0x07: 64 BCLK per frame,
-       32 bits per slot. Copying the MCLK code into reg 4 made a 128-BCLK
-       frame at 384 kHz, and the sign bit no longer landed on the I2S MSB. */
+    /* Reg 3 is MCLK/fs. Reg 4 is BCK/WS. The same code on both keeps a
+       64 BCLK frame. 0x07 is 48 kHz, 0x03 is 96 kHz, 0 is 384 kHz.
+       CLIO: the local saw is 125 Hz, 250 Hz and 1 kHz at those three rates.
+       At 384 kHz, t+97 still puts the S/PDIF sign bit on the I2S MSB. */
     switch(fs){
     case FS64:
         break;
     case FS128:
         DACMaster_ReadWrite_reg[2].data = 0; //128FS Eg, 49.152MHz/384kHz
+        DACMaster_ReadWrite_reg[3].data = 0;
         break;
     case FS256:
         DACMaster_ReadWrite_reg[2].data = 0x01; //256FS Eg, 49.152MHz/192kHz
+        DACMaster_ReadWrite_reg[3].data = 0x01;
         break;
     case FS512:
         DACMaster_ReadWrite_reg[2].data = 0x03; //512FS Eg, 49.152MHz/96kHz
+        DACMaster_ReadWrite_reg[3].data = 0x03;
         break;
     case FS1024:
         DACMaster_ReadWrite_reg[2].data = 0x07; //1024FS Eg, 49.152MHz/48kHz
+        DACMaster_ReadWrite_reg[3].data = 0x07;
         break;
     default:
         printf("Error FS\n");
