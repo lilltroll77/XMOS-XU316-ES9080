@@ -11,6 +11,7 @@
 #include "audio_fs.h"
 #include <spdif.h>
 #include "spdif_ring.h"
+#include "spdif_ssrc.h"
 #include <xscope.h>
 
 /* printf then uses the xLINK to the XTAG4. JTAG stdio would halt every
@@ -71,6 +72,15 @@ typedef struct {
     int32_t left;
     int32_t right;
 } stereo_channel_t;
+
+/* 192 kHz frames from SSRC. The 384 kHz loop takes one every second frame. */
+#define SSRC_RING 32
+typedef struct {
+    int32_t left[SSRC_RING];
+    int32_t right[SSRC_RING];
+    unsigned wr;
+    unsigned rd;
+} ssrc_link_t;
 
 static void configure_DAC_ADC(chanend c_status, client i2c_master_if i2c)
 {
@@ -161,18 +171,32 @@ static void spdif_bypass(streaming chanend c_audio)
 /* 384 kHz port service. A waiting S/PDIF pair is taken without waiting.
    The port write runs on every iteration, so a late pair repeats the last
    sample instead of stalling the port timer. TRS3 keeps a local 1 kHz saw. */
-unsafe static void play(volatile stereo_channel_t * unsafe stereo)
+unsafe static void play(volatile ssrc_link_t * unsafe link)
 {
     unsigned phase384 = 0;
     unsigned adc;
     unsigned slot_tail = 0;
+    unsigned hold = 0;
+    int32_t cur_l = 0;
+    int32_t cur_r = 0;
     const unsigned inc384 = 11184811;
     /* Each I2S slot is 32 bits, the ADC sample is the first 24.
        partin(24) returns 8 BCLK before the slot ends, which is when
        the following port write has to be posted. partin(8) then
-       throws away the padding so the next slot stays aligned. */
+       throws away the padding so the next slot stays aligned.
+       A 192 kHz SSRC frame is taken every second 384 kHz frame. */
     while (1) {
-        write_i2s_slot(stereo->left, stereo->right);
+        if ((hold & 1) == 0) {
+            unsigned rd = link->rd;
+            if (rd != link->wr) {
+                unsigned i = rd & (SSRC_RING - 1);
+                cur_l = link->left[i];
+                cur_r = link->right[i];
+                link->rd = rd + 1;
+            }
+        }
+        hold++;
+        write_i2s_slot(cur_l, cur_r);
         if (slot_tail)
             partin(p_adc_data, 8);
         slot_tail = 1;
@@ -186,7 +210,7 @@ unsafe static void play(volatile stereo_channel_t * unsafe stereo)
 
 /* ES9080 is I2S master at 384 kHz. S/PDIF is 48 kHz and is not waited on.
    DCF is not started. */
-unsafe static void i2s_dac(chanend c_status, volatile stereo_channel_t * unsafe stereo)
+unsafe static void i2s_dac(chanend c_status, volatile ssrc_link_t * unsafe link)
 {
     unsigned i;
     int adc_ok;
@@ -232,7 +256,7 @@ unsafe static void i2s_dac(chanend c_status, volatile stereo_channel_t * unsafe 
     start_clock(clk_i2s);
     printf("\n");
     printf("============================================================\n");
-    printf("AUDIO START: S/PDIF LOCKED AT 48 kHz. NO RATE HUNT. DAC running at %u Hz.\n", FS);
+    printf("AUDIO START: S/PDIF 48 kHz SSRC to 192 kHz. DAC running at %u Hz.\n", FS);
     printf("============================================================\n");
     fflush(stdout);
 
@@ -247,14 +271,18 @@ unsafe static void i2s_dac(chanend c_status, volatile stereo_channel_t * unsafe 
         }
         asm("setpt res[%0] , %1 " :: "r"(p_adc_data), "r"(sample_t));
     }
-    play(stereo);
+    play(link);
 }
 
-unsafe void audio_rx(streaming chanend c_audio, volatile stereo_channel_t * unsafe stereo  )
+unsafe void audio_rx(streaming chanend c_audio, volatile ssrc_link_t * unsafe link)
 {
     unsigned counter = 0;
     unsigned count_zeros = 0;
     int32_t left = 0;
+    int32_t out_l[32];
+    int32_t out_r[32];
+
+    spdif_ssrc_init();
 
     while (1) {
         int32_t sample;
@@ -262,16 +290,26 @@ unsafe void audio_rx(streaming chanend c_audio, volatile stereo_channel_t * unsa
         select {
         case spdif_rx_sample(c_audio, sample, index):
             /* index 0 is left (preamble X or Z), index 1 is right (Y).
-               spdif_rx puts the preamble in bits 3:0 and the audio in bits 27:4.
-               spdif_rx_sample moves that audio to bits 31:8, which is what
-               write_i2s_slot ships to the DAC. The raw word is never 0. */
+               spdif_rx_sample moves the 24-bit audio to bits 31:8. */
             if (index == 0) {
                 left = sample;
             } else {
-                stereo->left = left;
-                stereo->right = sample;
+                unsigned n;
+                unsigned i;
                 xscope_int(SPDIF_LEFT, (unsigned)left);
                 xscope_int(SPDIF_RIGHT, (unsigned)sample);
+                n = spdif_ssrc_push(left, sample, out_l, out_r, 32);
+                for (i = 0; i < n; i++) {
+                    unsigned wr = link->wr;
+                    unsigned slot = wr & (SSRC_RING - 1);
+                    unsigned next = (wr + 1) & (SSRC_RING - 1);
+                    if (next == (link->rd & (SSRC_RING - 1))) {
+                        break;
+                    }
+                    link->left[slot] = out_l[i];
+                    link->right[slot] = out_r[i];
+                    link->wr = wr + 1;
+                }
                 if (left == 0 && sample == 0)
                     count_zeros++;
                 else
@@ -301,8 +339,8 @@ int main(void)
 
     par {
         on tile[0]: unsafe{
-            stereo_channel_t stereo = { 0, 0 };
-            volatile stereo_channel_t * unsafe ptr = &stereo;
+            ssrc_link_t link = { {0}, {0}, 0, 0 };
+            volatile ssrc_link_t * unsafe ptr = &link;
                 par {
                 //spdif_collect(c_spdif_frames);
                 //spdif_bypass(c_audio);
