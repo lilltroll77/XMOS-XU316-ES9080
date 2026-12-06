@@ -12,7 +12,8 @@
    holds each output sample for two 384 kHz frames. Ticks are 100 MHz. */
 #define ASRC_FS_IN    FS_CODE_48
 #define ASRC_FS_OUT   FS_CODE_192
-#define INTERP_TICKS  521
+/* lib_src interpolation_ticks_2D[FS_CODE_48][FS_CODE_192] = 2083 (48 kHz input period). */
+#define INTERP_TICKS  2083
 /* Deep enough that catching up the 64-frame S/PDIF ring does not latch
    the FIFO's stop_producing flag. Half of this is the locked delay. */
 #define FIFO_DEPTH     256

@@ -10,8 +10,8 @@
 #include "init_ADC.h"
 #include "audio_fs.h"
 #include <spdif.h>
-#include "spdif_ring.h"
-#include "spdif_ssrc.h"
+#include "spdif_asrc.h"
+#include "spdif_paths.h"
 #include <xscope.h>
 
 /* printf then uses the xLINK to the XTAG4. JTAG stdio would halt every
@@ -68,18 +68,17 @@ on tile[0]: in port p_wclk = PORT_DAC_WCLK;
 on tile[0]: out buffered port:32 p_dac_data[4] = {PORT_DAC_DATA0, PORT_DAC_DATA1, PORT_DAC_DATA2, PORT_DAC_DATA3};
 on tile[0]: in buffered port:32 p_adc_data = PORT_ADC_DATA;
 
-typedef struct {
-    int32_t left;
-    int32_t right;
-} stereo_channel_t;
-
-/* 192 kHz frames from SSRC. The 384 kHz loop takes one every second frame. */
+/* 192 kHz frames. The 384 kHz loop takes one every second frame.
+   audio_rx watches rd to see how fast the DAC is consuming. */
 #define SSRC_RING 32
+#define LINK_TARGET_DEPTH 16
 typedef struct {
     int32_t left[SSRC_RING];
     int32_t right[SSRC_RING];
     unsigned wr;
     unsigned rd;
+    int rd_ts;
+    unsigned started;
 } ssrc_link_t;
 
 static void configure_DAC_ADC(chanend c_status, client i2c_master_if i2c)
@@ -109,65 +108,6 @@ static inline void write_i2s_slot(int32_t data01, int32_t data23)
     p_dac_data[3] <: b;
 }
 
-/* Pair a left and a right S/PDIF subframe and forward them with a
-   100 MHz timestamp. index 0 is left, index 1 is right. */
-static void spdif_forward(streaming chanend c_rx, streaming chanend c_out)
-{
-    int32_t sample;
-    size_t index;
-    int32_t left = 0;
-    timer tmr;
-
-    while (1) {
-        select {
-        case spdif_rx_sample(c_rx, sample, index):
-            if (index == 0) {
-                left = SPDIF_RX_EXTRACT_SAMPLE(sample);
-            } else {
-                int ts;
-                tmr :> ts;
-                c_out <: left;
-                c_out <: (int32_t)SPDIF_RX_EXTRACT_SAMPLE(sample);
-                c_out <: ts;
-            }
-            break;
-        }
-    }
-}
-
-static void spdif_collect(streaming chanend c_in)
-{
-    while (1) {
-        int32_t left;
-        int32_t right;
-        int32_t timestamp;
-        c_in :> left;
-        c_in :> right;
-        c_in :> timestamp;
-        spdif_ring_push(left, right, timestamp);
-    }
-}
-
-/* One 48 kHz S/PDIF pair, forwarded unchanged. No ASRC. */
-static void spdif_bypass(streaming chanend c_audio)
-{
-    timer pause;
-
-    while (1) {
-        int32_t left;
-        int32_t right;
-        int32_t timestamp;
-        unsigned now;
-        if (!spdif_ring_pop(left, right, timestamp)) {
-            pause :> now;
-            pause when timerafter(now + 1000) :> void;
-            continue;
-        }
-        c_audio <: left;
-        c_audio <: right;
-    }
-}
-
 /* 384 kHz port service. A waiting S/PDIF pair is taken without waiting.
    The port write runs on every iteration, so a late pair repeats the last
    sample instead of stalling the port timer. TRS3 keeps a local 1 kHz saw. */
@@ -180,18 +120,23 @@ unsafe static void play(volatile ssrc_link_t * unsafe link)
     int32_t cur_l = 0;
     int32_t cur_r = 0;
     const unsigned inc384 = 11184811;
+    link->started = 1;
     /* Each I2S slot is 32 bits, the ADC sample is the first 24.
        partin(24) returns 8 BCLK before the slot ends, which is when
        the following port write has to be posted. partin(8) then
        throws away the padding so the next slot stays aligned.
-       A 192 kHz SSRC frame is taken every second 384 kHz frame. */
+       A 192 kHz frame is taken every second 384 kHz frame.
+       Nothing else belongs in this loop: those 8 BCLK are the whole budget. */
     while (1) {
         if ((hold & 1) == 0) {
             unsigned rd = link->rd;
             if (rd != link->wr) {
                 unsigned i = rd & (SSRC_RING - 1);
+                int t_now;
+                asm volatile("gettime %0" : "=r"(t_now));
                 cur_l = link->left[i];
                 cur_r = link->right[i];
+                link->rd_ts = t_now;
                 link->rd = rd + 1;
             }
         }
@@ -215,15 +160,6 @@ unsafe static void i2s_dac(chanend c_status, volatile ssrc_link_t * unsafe link)
     unsigned i;
     int adc_ok;
     unsigned t;
-
-    printf("\n");
-    printf("============================================================\n");
-    printf("TEST: S/PDIF LOCKED AT 48 kHz. NO RATE HUNT. NO ASRC. NO DCF.\n");
-    printf("Port write runs every frame. A late pair repeats the last sample.\n");
-    printf("TRS1 = left, TRS2 = right, TRS3 = local 1 kHz saw, TRS4 = off.\n");
-    printf("============================================================\n");
-    printf("\n");
-    fflush(stdout);
 
     p_ena_e <: 0;
     p_ena_f <: 0b1000;
@@ -256,7 +192,7 @@ unsafe static void i2s_dac(chanend c_status, volatile ssrc_link_t * unsafe link)
     start_clock(clk_i2s);
     printf("\n");
     printf("============================================================\n");
-    printf("AUDIO START: S/PDIF 48 kHz SSRC to 192 kHz. DAC running at %u Hz.\n", FS);
+    printf("AUDIO START: S/PDIF 48 kHz ASRC to 192 kHz locked to the DAC. DAC running at %u Hz.\n", FS);
     printf("============================================================\n");
     fflush(stdout);
 
@@ -266,6 +202,7 @@ unsafe static void i2s_dac(chanend c_status, volatile ssrc_link_t * unsafe link)
     p_wclk when pinseq(1) :> void @ t;
     {
         unsigned sample_t = t + 97;
+        #pragma loop unroll
         for (i = 0; i < 4; i++) {
             asm("setpt res[%0] , %1 " :: "r"(p_dac_data[i]), "r"(sample_t));
         }
@@ -276,54 +213,108 @@ unsafe static void i2s_dac(chanend c_status, volatile ssrc_link_t * unsafe link)
 
 unsafe void audio_rx(streaming chanend c_audio, volatile ssrc_link_t * unsafe link)
 {
-    unsigned counter = 0;
-    unsigned count_zeros = 0;
+    //unsigned counter = 0;
+    //unsigned count_zeros = 0;
+    unsigned pairs = 0;
+    unsigned primed = 0;
+    int prev_ts = 0;
     int32_t left = 0;
-    int32_t out_l[32];
-    int32_t out_r[32];
+    timer spdif_time;
 
-    spdif_ssrc_init();
+    spdif_asrc_init();
 
     while (1) {
         int32_t sample;
         size_t index;
         select {
-        case spdif_rx_sample(c_audio, sample, index):
+        case spdif_rx_sample(c_audio, sample, index): {
+            /* The select already took the word off the channel. Read the
+               100 MHz timer before anything else, so xscope cannot move it. */
+            int ts_in;
+            spdif_time :> ts_in;
             /* index 0 is left (preamble X or Z), index 1 is right (Y).
                spdif_rx_sample moves the 24-bit audio to bits 31:8. */
             if (index == 0) {
                 left = sample;
             } else {
-                unsigned n;
+                unsigned n = 0;
                 unsigned i;
+                int ts_dac = ts_in;
+                if (!link->started) {
+                    break;
+                }
                 xscope_int(SPDIF_LEFT, (unsigned)left);
                 xscope_int(SPDIF_RIGHT, (unsigned)sample);
-                n = spdif_ssrc_push(left, sample, out_l, out_r, 32);
-                for (i = 0; i < n; i++) {
-                    unsigned wr = link->wr;
-                    unsigned slot = wr & (SSRC_RING - 1);
-                    unsigned next = (wr + 1) & (SSRC_RING - 1);
-                    if (next == (link->rd & (SSRC_RING - 1))) {
-                        break;
-                    }
-                    link->left[slot] = out_l[i];
-                    link->right[slot] = out_r[i];
-                    link->wr = wr + 1;
+                /* Refill link BEFORE spdif_asrc_input() so link always holds
+                   LINK_TARGET_DEPTH (16 samples = 83 us) when asrc_process()
+                   runs (~26 us), preventing play() underruns. */
+                if (primed) {
+                    unsigned rd_now = link->rd;
+                    ts_dac = link->rd_ts;
+                    unsigned depth = link->wr - rd_now;
+                    unsigned space = (SSRC_RING - 1) - depth;
+                    if (depth < LINK_TARGET_DEPTH)
+                        n = LINK_TARGET_DEPTH - depth;
+                    if (n > space)
+                        n = space;
+                } else if (pairs >= 4) {
+                    n = LINK_TARGET_DEPTH;
                 }
+                if (n > 0) {
+                    int origin;
+                    int dt;
+                    int acc = 0;
+                    if (!primed) {
+                        dt = 521 * (int)n;
+                        origin = ts_in - dt;
+                        primed = 1;
+                        prev_ts = ts_in;
+                    } else {
+                        dt = ts_dac - prev_ts;
+                        if (dt < (int)n || dt > (int)n * 2000) {
+                            dt = 521 * (int)n;
+                            origin = ts_dac - dt;
+                        } else {
+                            origin = prev_ts;
+                        }
+                        prev_ts = ts_dac;
+                    }
+                    for (i = 0; i < n; i++) {
+                        int32_t out_l;
+                        int32_t out_r;
+                        unsigned wr = link->wr;
+                        unsigned slot = wr & (SSRC_RING - 1);
+                        unsigned next = (wr + 1) & (SSRC_RING - 1);
+                        int ts;
+                        if (next == (link->rd & (SSRC_RING - 1)))
+                            break;
+                        acc += dt;
+                        ts = origin + acc / (int)n;
+                        spdif_asrc_output(out_l, out_r, ts);
+                        link->left[slot] = out_l;
+                        link->right[slot] = out_r;
+                        link->wr = wr + 1;
+                    }
+                }
+                spdif_asrc_input(left, sample, ts_in);
+                pairs++;
+                /*
                 if (left == 0 && sample == 0)
                     count_zeros++;
                 else
                     count_zeros = 0;
                 counter++;
-                if (counter == 480000) {
+                if (counter == 480000) { // 10 s of 48 kHz pairs 
                     printf("10 s S/PDIF 48 kHz. %u zero pairs. left=0x%08x right=0x%08x\n",
                            count_zeros, (unsigned)left, (unsigned)sample);
                     fflush(stdout);
                     counter = 0;
                     count_zeros = 0;
                 }
+                */
             }
             break;
+        }
         }
     }
 }
@@ -339,7 +330,7 @@ int main(void)
 
     par {
         on tile[0]: unsafe{
-            ssrc_link_t link = { {0}, {0}, 0, 0 };
+            ssrc_link_t link = { {0}, {0}, 0, 0, 0, 0 };
             volatile ssrc_link_t * unsafe ptr = &link;
                 par {
                 //spdif_collect(c_spdif_frames);
