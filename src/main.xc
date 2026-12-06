@@ -68,13 +68,17 @@ on tile[0]: in port p_wclk = PORT_DAC_WCLK;
 on tile[0]: out buffered port:32 p_dac_data[4] = {PORT_DAC_DATA0, PORT_DAC_DATA1, PORT_DAC_DATA2, PORT_DAC_DATA3};
 on tile[0]: in buffered port:32 p_adc_data = PORT_ADC_DATA;
 
-/* 192 kHz frames. The 384 kHz loop takes one every second frame.
-   audio_rx watches rd to see how fast the DAC is consuming. */
+/* 192 kHz frames (pre-bitrev'd 24-bit I2S words). The 384 kHz loop takes one
+   every second frame. audio_rx watches rd to see how fast the DAC is consuming. */
 #define SSRC_RING 32
 #define LINK_TARGET_DEPTH 16
 typedef struct {
-    int32_t left[SSRC_RING];
-    int32_t right[SSRC_RING];
+    unsigned l;
+    unsigned r;
+} ssrc_frame_t;
+
+typedef struct {
+    ssrc_frame_t buf[SSRC_RING];
     unsigned wr;
     unsigned rd;
     int rd_ts;
@@ -97,15 +101,20 @@ static void configure_DAC_ADC(chanend c_status, client i2c_master_if i2c)
 /* Adjacent pins share a TRS jack. Reg 107 = 0xCC inverts CH3, CH4, CH7 and CH8.
    Slot 0 is TRS1 on DATA0/1 and TRS2 on DATA2/3.
    Slot 1 is TRS4 on DATA0/1 and TRS3 on DATA2/3. */
+static inline void write_i2s_slot_raw(unsigned a, unsigned b)
+{
+    p_dac_data[0] <: a;
+    p_dac_data[1] <: a;
+    p_dac_data[2] <: b;
+    p_dac_data[3] <: b;
+}
+
 static inline void write_i2s_slot(int32_t data01, int32_t data23)
 {
     unsigned a = bitrev((unsigned)data01) & 0xFFFFFF;
     unsigned b = bitrev((unsigned)data23) & 0xFFFFFF;
 
-    p_dac_data[0] <: a;
-    p_dac_data[1] <: a;
-    p_dac_data[2] <: b;
-    p_dac_data[3] <: b;
+    write_i2s_slot_raw(a, b);
 }
 
 /* 384 kHz port service. A waiting S/PDIF pair is taken without waiting.
@@ -115,10 +124,9 @@ unsafe static void play(volatile ssrc_link_t * unsafe link)
 {
     unsigned phase384 = 0;
     unsigned adc;
-    unsigned slot_tail = 0;
-    unsigned hold = 0;
-    int32_t cur_l = 0;
-    int32_t cur_r = 0;
+    unsigned rd = 0;
+    unsigned cur_l = 0;
+    unsigned cur_r = 0;
     const unsigned inc384 = 11184811;
     link->started = 1;
     /* Each I2S slot is 32 bits, the ADC sample is the first 24.
@@ -127,30 +135,53 @@ unsafe static void play(volatile ssrc_link_t * unsafe link)
        throws away the padding so the next slot stays aligned.
        A 192 kHz frame is taken every second 384 kHz frame.
        Nothing else belongs in this loop: those 8 BCLK are the whole budget. */
+
+    /* First 192 kHz pair (two 384 kHz frames) peels off the initial missing
+       partin(8) so the main loop has zero startup or hold-parity branches. */
+    write_i2s_slot_raw(cur_l, cur_r);
+    adc = partin(p_adc_data, 24) << 8;
+    write_i2s_slot(adc, (int32_t)phase384);
+    partin(p_adc_data, 8);
+    partin(p_adc_data, 24);
+    phase384 += inc384;
+
+    write_i2s_slot_raw(cur_l, cur_r);
+    partin(p_adc_data, 8);
+    adc = partin(p_adc_data, 24) << 8;
+    write_i2s_slot(adc, (int32_t)phase384);
+    partin(p_adc_data, 8);
+    partin(p_adc_data, 24);
+    phase384 += inc384;
+
     while (1) {
-        if ((hold & 1) == 0) {
-            unsigned rd = link->rd;
-            if (rd != link->wr) {
-                unsigned i = rd & (SSRC_RING - 1);
-                int t_now;
-                asm volatile("gettime %0" : "=r"(t_now));
-                cur_l = link->left[i];
-                cur_r = link->right[i];
-                link->rd_ts = t_now;
-                link->rd = rd + 1;
-            }
+        /* Even 384 kHz frame: take one pre-bitrev'd 192 kHz frame. */
+        if (rd != link->wr) {
+            unsigned i = rd & (SSRC_RING - 1);
+            int t_now;
+            asm volatile("gettime %0" : "=r"(t_now));
+            cur_l = link->buf[i].l;
+            cur_r = link->buf[i].r;
+            link->rd_ts = t_now;
+            rd++;
+            link->rd = rd;
         }
-        hold++;
-        write_i2s_slot(cur_l, cur_r);
-        if (slot_tail)
-            partin(p_adc_data, 8);
-        slot_tail = 1;
+        write_i2s_slot_raw(cur_l, cur_r);
+        partin(p_adc_data, 8);
         adc = partin(p_adc_data, 24) << 8;
         write_i2s_slot(adc, (int32_t)phase384);
         partin(p_adc_data, 8);
         partin(p_adc_data, 24);
         phase384 += inc384;
-        }
+
+        /* Odd 384 kHz frame: hold the same 192 kHz frame. */
+        write_i2s_slot_raw(cur_l, cur_r);
+        partin(p_adc_data, 8);
+        adc = partin(p_adc_data, 24) << 8;
+        write_i2s_slot(adc, (int32_t)phase384);
+        partin(p_adc_data, 8);
+        partin(p_adc_data, 24);
+        phase384 += inc384;
+    }
 }
 
 /* ES9080 is I2S master at 384 kHz. S/PDIF is 48 kHz and is not waited on.
@@ -217,6 +248,7 @@ unsafe void audio_rx(streaming chanend c_audio, volatile ssrc_link_t * unsafe li
     //unsigned count_zeros = 0;
     unsigned pairs = 0;
     unsigned primed = 0;
+    unsigned wr = 0;
     int prev_ts = 0;
     int32_t left = 0;
     timer spdif_time;
@@ -243,15 +275,15 @@ unsafe void audio_rx(streaming chanend c_audio, volatile ssrc_link_t * unsafe li
                 if (!link->started) {
                     break;
                 }
-                xscope_int(SPDIF_LEFT, (unsigned)left);
-                xscope_int(SPDIF_RIGHT, (unsigned)sample);
+                //xscope_int(SPDIF_LEFT, (unsigned)left);
+                //xscope_int(SPDIF_RIGHT, (unsigned)sample);
                 /* Refill link BEFORE spdif_asrc_input() so link always holds
                    LINK_TARGET_DEPTH (16 samples = 83 us) when asrc_process()
                    runs (~26 us), preventing play() underruns. */
                 if (primed) {
                     unsigned rd_now = link->rd;
                     ts_dac = link->rd_ts;
-                    unsigned depth = link->wr - rd_now;
+                    unsigned depth = wr - rd_now;
                     unsigned space = (SSRC_RING - 1) - depth;
                     if (depth < LINK_TARGET_DEPTH)
                         n = LINK_TARGET_DEPTH - depth;
@@ -263,7 +295,8 @@ unsafe void audio_rx(streaming chanend c_audio, volatile ssrc_link_t * unsafe li
                 if (n > 0) {
                     int origin;
                     int dt;
-                    int acc = 0;
+                    unsigned step_q15;
+                    unsigned acc_q15 = 0;
                     if (!primed) {
                         dt = 521 * (int)n;
                         origin = ts_in - dt;
@@ -279,22 +312,21 @@ unsafe void audio_rx(streaming chanend c_audio, volatile ssrc_link_t * unsafe li
                         }
                         prev_ts = ts_dac;
                     }
+                    /* Single division per S/PDIF pair (Q15: dt <= 62000 fits easily). */
+                    step_q15 = ((unsigned)dt << 15) / n;
                     for (i = 0; i < n; i++) {
                         int32_t out_l;
                         int32_t out_r;
-                        unsigned wr = link->wr;
                         unsigned slot = wr & (SSRC_RING - 1);
-                        unsigned next = (wr + 1) & (SSRC_RING - 1);
                         int ts;
-                        if (next == (link->rd & (SSRC_RING - 1)))
-                            break;
-                        acc += dt;
-                        ts = origin + acc / (int)n;
+                        acc_q15 += step_q15;
+                        ts = origin + (int)(acc_q15 >> 15);
                         spdif_asrc_output(out_l, out_r, ts);
-                        link->left[slot] = out_l;
-                        link->right[slot] = out_r;
-                        link->wr = wr + 1;
+                        link->buf[slot].l = bitrev((unsigned)out_l) & 0xFFFFFF;
+                        link->buf[slot].r = bitrev((unsigned)out_r) & 0xFFFFFF;
+                        wr++;
                     }
+                    link->wr = wr;
                 }
                 spdif_asrc_input(left, sample, ts_in);
                 pairs++;
@@ -330,7 +362,7 @@ int main(void)
 
     par {
         on tile[0]: unsafe{
-            ssrc_link_t link = { {0}, {0}, 0, 0, 0, 0 };
+            ssrc_link_t link = { {{0, 0}}, 0, 0, 0, 0 };
             volatile ssrc_link_t * unsafe ptr = &link;
                 par {
                 //spdif_collect(c_spdif_frames);
