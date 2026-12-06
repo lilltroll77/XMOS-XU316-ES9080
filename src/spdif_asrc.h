@@ -13,4 +13,9 @@ void spdif_asrc_output(REFERENCE_PARAM(int32_t, left),
                        REFERENCE_PARAM(int32_t, right),
                        int32_t timestamp);
 
+void adc_cal_init(void);
+void adc_cal_push(int32_t ch1_q31, int32_t ch2_q31,
+                  unsigned pk1, unsigned pk2,
+                  unsigned wb1, unsigned wb2);
+
 #endif

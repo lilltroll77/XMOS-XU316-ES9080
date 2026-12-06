@@ -61,9 +61,10 @@ on tile[1]: clock clk_spdif = XS1_CLKBLK_1;
 on tile[1]: port p_scl = PORT_SCL;
 on tile[1]: port p_sda = PORT_SDA;
 
-/* Same power and I2S pins as Test_Board. 4E/4F turn on the LDO and the DAC. */
-on tile[0]: out port p_ena_e = XS1_PORT_4E;
-on tile[0]: out port p_ena_f = XS1_PORT_4F;
+/* Same power and I2S pins as Test_Board. 4E/4F turn on the LDO, DAC and ADC. */
+on tile[0]: out port p_ena_e = PORT_X0_4E;
+on tile[0]: out port p_ena_f = PORT_X0_4F;
+on tile[0]: in port p_gpio = PORT_GPIO; /* 8D7 = ES9826Q GPIO4 (ADC peak/clip interrupt) */
 on tile[0]: port p_dac_bclk = PORT_DAC_BCLK;
 on tile[0]: clock clk_i2s = XS1_CLKBLK_1;
 on tile[0]: in port p_wclk = PORT_DAC_WCLK;
@@ -124,6 +125,127 @@ static inline void write_i2s_slot(int32_t data01, int32_t data23)
     write_i2s_slot_raw(a, b);
 }
 
+/* Set to 1 to run dual-channel 384 kHz ADC current calibration (narrowband 1 kHz
+   + wideband 384 kHz RMS/Peak/DC) while keeping DAC pass-through alive. */
+#define ADC_CAL_MODE 1
+
+#ifdef ADC_CAL_MODE
+#define CAL_RING 64
+typedef struct {
+    int32_t ch1;
+    int32_t ch2;
+    unsigned pk1;
+    unsigned pk2;
+    unsigned wb1;
+    unsigned wb2;
+} cal_pkt_t;
+
+typedef struct {
+    cal_pkt_t buf[CAL_RING];
+    unsigned wr;
+    unsigned rd;
+} cal_ring_t;
+
+unsafe static void adc_cal_worker(volatile cal_ring_t * unsafe ring)
+{
+    unsigned rd = 0;
+    adc_cal_init();
+    while (1) {
+        if (rd != ring->wr) {
+            unsigned i = rd & (CAL_RING - 1);
+            int32_t c1 = ring->buf[i].ch1;
+            int32_t c2 = ring->buf[i].ch2;
+            unsigned p1 = ring->buf[i].pk1;
+            unsigned p2 = ring->buf[i].pk2;
+            unsigned w1 = ring->buf[i].wb1;
+            unsigned w2 = ring->buf[i].wb2;
+            rd++;
+            ring->rd = rd;
+            adc_cal_push(c1, c2, p1, p2, w1, w2);
+        }
+    }
+}
+
+unsafe static void play_cal(volatile ssrc_link_t * unsafe link,
+                            volatile cal_ring_t * unsafe ring,
+                            unsigned t)
+{
+    unsigned rd = 0;
+    unsigned cur_l_raw = 0;
+    unsigned cur_r = 0;
+    /* p_adc_data is an input port: setpt sets the completion time of the 32nd bit.
+       t = rising WCLK (CH2 start); t+96 = falling WCLK (CH1 start);
+       t+129 = completion of CH1 Slot 0 (bits t+98..t+129), followed by CH2 Slot 1. */
+    unsigned sample_t = t + 129;
+    unsigned dec = 0;
+    int32_t sum1 = 0, sum2 = 0;
+    unsigned pk1 = 0, pk2 = 0;
+    unsigned wb1 = 0, wb2 = 0;
+    unsigned wr = 0;
+
+    asm("setpt res[%0] , %1 " :: "r"(p_adc_data), "r"(sample_t));
+    link->started = 1;
+
+    write_i2s_slot_raw(0, 0);
+    write_i2s_slot_raw(0, 0);
+
+    while (1) {
+        unsigned raw1, raw2;
+        int32_t s1, s2;
+        unsigned a1, a2;
+        int t1, t2;
+
+        if ((dec & 1u) == 0 && rd != link->wr) {
+            unsigned i = rd & (SSRC_RING - 1);
+            int t_now;
+            asm volatile("gettime %0" : "=r"(t_now));
+            cur_l_raw = bitrev((unsigned)link->buf[i].l) & 0xFFFFFF;
+            cur_r = link->buf[i].r;
+            link->rd_ts = t_now;
+            rd++;
+            link->rd = rd;
+        }
+
+        p_adc_data :> raw1;
+        write_i2s_slot_raw(cur_l_raw, cur_r);
+        p_adc_data :> raw2;
+        write_i2s_slot_raw(0, 0);
+
+        s1 = (int32_t)(bitrev(raw1) & ~0xFFu);
+        s2 = (int32_t)(bitrev(raw2) & ~0xFFu);
+
+        sum1 += (s1 >> 3);
+        sum2 += (s2 >> 3);
+        a1 = (unsigned)(s1 < 0 ? -s1 : s1);
+        a2 = (unsigned)(s2 < 0 ? -s2 : s2);
+        if (a1 > pk1) pk1 = a1;
+        if (a2 > pk2) pk2 = a2;
+        t1 = s1 >> 17;
+        t2 = s2 >> 17;
+        wb1 += (unsigned)(t1 * t1);
+        wb2 += (unsigned)(t2 * t2);
+
+        dec++;
+        if (dec == 8) {
+            unsigned slot = wr & (CAL_RING - 1);
+            ring->buf[slot].ch1 = sum1;
+            ring->buf[slot].ch2 = sum2;
+            ring->buf[slot].pk1 = pk1;
+            ring->buf[slot].pk2 = pk2;
+            ring->buf[slot].wb1 = wb1;
+            ring->buf[slot].wb2 = wb2;
+            wr++;
+            ring->wr = wr;
+            dec = 0;
+            sum1 = 0; sum2 = 0;
+            pk1 = 0; pk2 = 0;
+            wb1 = 0; wb2 = 0;
+        }
+    }
+}
+#endif
+
+#ifndef ADC_CAL_MODE
 /* 384 kHz closed-loop I2S port service paired with DCF_fast.S.
    Dcf() owns p_adc_data and runs U_OUT = F(X - k*I_OUT) + G(I_OUT) at 384 kHz
    (~0.74 us hot path for G=16, F=3). Slot 0 drives TRS1=U_OUT, TRS2=S/PDIF R;
@@ -169,6 +291,7 @@ unsafe static void play(volatile ssrc_link_t * unsafe link,
         write_i2s_slot_raw(0, 0);
     }
 }
+#endif
 
 /* ES9080 is I2S master at 384 kHz. DCF_fast.S runs closed-loop at 384 kHz on its
    own logical core reading ES9826 ADC directly from p_adc_data. */
@@ -228,12 +351,21 @@ unsafe static void i2s_dac(chanend c_status, chanend c_dcf_coef,
         }
     }
     {
+#ifdef ADC_CAL_MODE
+        cal_ring_t cal_ring = { {{0, 0, 0, 0, 0, 0}}, 0, 0 };
+        volatile cal_ring_t * unsafe cal_ptr = &cal_ring;
+        par {
+            play_cal(link, cal_ptr, t);
+            adc_cal_worker(cal_ptr);
+        }
+#else
         streaming chan c_dcf_audio;
         streaming chan c_dcf_i2s;
         par {
             Dcf(c_dcf_i2s, c_dcf_audio, c_dcf_coef, p_adc_data, t);
             play(link, c_dcf_audio, c_dcf_i2s);
         }
+#endif
     }
 }
 
@@ -386,6 +518,55 @@ static void dcf_init_coefs(chanend c_dcf_coef)
     }
 }
 
+/* ES9826Q GPIO4 (OR of CH1/CH2 peak detect interrupts) is wired to X0_8D7 (bit 7 of PORT_GPIO).
+   Runs as a [[combinable]] event-driven task on tile[0] (0% CPU while idle). */
+#define ADC_CLIP_MASK      (1u << 7)
+#define ADC_CLIP_LOG_TICKS 50000000u /* 500 ms @ 100 MHz ref clock */
+
+[[combinable]]
+static void adc_clip_monitor(in port p_gpio)
+{
+    timer tmr;
+    unsigned prev;
+    unsigned clip_count = 0;
+    unsigned last_reported = 0;
+    unsigned next_log_t = 0;
+    int cooldown = 0;
+
+    p_gpio :> prev;
+
+    while (1) {
+        select {
+        case p_gpio when pinsneq(prev) :> unsigned val:
+            if (!(prev & ADC_CLIP_MASK) && (val & ADC_CLIP_MASK)) {
+                clip_count++;
+                if (!cooldown) {
+                    printf("ADC CLIP! (count=%u, gpio=0x%02x)\n", clip_count, val);
+                    fflush(stdout);
+                    last_reported = clip_count;
+                    tmr :> next_log_t;
+                    next_log_t += ADC_CLIP_LOG_TICKS;
+                    cooldown = 1;
+                }
+            }
+            prev = val;
+            break;
+
+        case cooldown => tmr when timerafter(next_log_t) :> unsigned now:
+            if (clip_count != last_reported) {
+                printf("ADC CLIP! (+%u more, total=%u)\n",
+                       clip_count - last_reported, clip_count);
+                fflush(stdout);
+                last_reported = clip_count;
+                next_log_t = now + ADC_CLIP_LOG_TICKS;
+            } else {
+                cooldown = 0;
+            }
+            break;
+        }
+    }
+}
+
 int main(void)
 {
     chan c_status;
@@ -404,6 +585,9 @@ int main(void)
                 //spdif_bypass(c_audio);
                 audio_rx(c_audio, ptr);
                 i2s_dac(c_status, c_dcf_coef, ptr);
+                [[combine]] par {
+                    adc_clip_monitor(p_gpio);
+                }
             }
         }
         on tile[1]: {

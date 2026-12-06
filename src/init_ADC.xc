@@ -111,6 +111,22 @@ int init_ADC_slave_384(client i2c_master_if i2c)
     check(i2c.write_reg(rw7, 68, 0xAA), 68, 0xAA, count);
     check(i2c.write_reg(rw7, 62, 0xCB), 62, 0xCB, count);
 
+    /* Configure ES9826Q Peak Detector -> GPIO4 (pin 26 -> XMOS X0_8D7 / ESP32 IO15).
+       Threshold 0xF0 (~-0.5 dBFS), self-clearing CH1/CH2 peak interrupts OR'd on GPIO4.
+       Keep GPIO3_CFG=2 (PCM DATA) and GPIO5/6 tristated for ESP32 use. */
+    check(i2c.write_reg(rw7, 39, 0xF0), 39, 0xF0, count); /* CH1_PEAK_THRESH (~-0.5 dBFS) */
+    check(i2c.write_reg(rw7, 40, 0xF0), 40, 0xF0, count); /* CH2_PEAK_THRESH (~-0.5 dBFS) */
+    check(i2c.write_reg(rw7, 38, 0x2B), 38, 0x2B, count); /* DECAY=10, EN_PEAK_CH1|CH2 */
+    check(i2c.write_reg(rw7, 12, 0x0C), 12, 0x0C, count); /* unmask CH1|CH2_PEAK_DET */
+    check(i2c.write_reg(rw7, 27, 0x72), 27, 0x72, count); /* GPIO4=OR_INT(7), GPIO3=PCM_DATA(2) */
+    {
+        uint8_t r29 = i2c.read_reg(rw7, 29, result);
+        if (result != I2C_REGOP_SUCCESS)
+            r29 = 0xC4; /* datasheet default: reserved=3, GPIO3_OE=1 */
+        r29 |= (1u << 3); /* GPIO4_OE=1, keep GPIO3_OE=1, GPIO5/6 tristate */
+        check(i2c.write_reg(rw7, 29, r29), 29, r29, count);
+    }
+
     check(i2c.write_reg(rw7, 0, 0x06), 0, 0x06, count);
 
     r0 = i2c.read_reg(rw7, 0, result);
