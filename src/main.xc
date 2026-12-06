@@ -12,6 +12,8 @@
 #include <spdif.h>
 #include "spdif_asrc.h"
 #include "spdif_paths.h"
+#include "DCF.h"
+#include "filters.h"
 #include <xscope.h>
 
 /* printf then uses the xLINK to the XTAG4. JTAG stdio would halt every
@@ -68,12 +70,12 @@ on tile[0]: in port p_wclk = PORT_DAC_WCLK;
 on tile[0]: out buffered port:32 p_dac_data[4] = {PORT_DAC_DATA0, PORT_DAC_DATA1, PORT_DAC_DATA2, PORT_DAC_DATA3};
 on tile[0]: in buffered port:32 p_adc_data = PORT_ADC_DATA;
 
-/* 192 kHz frames (pre-bitrev'd 24-bit I2S words). The 384 kHz loop takes one
-   every second frame. audio_rx watches rd to see how fast the DAC is consuming. */
+/* 192 kHz frames: l is raw Q31 for Dcf(), r is pre-bitrev'd 24-bit I2S for TRS2.
+   The 384 kHz loop takes one every second frame. audio_rx watches rd to track DAC rate. */
 #define SSRC_RING 32
 #define LINK_TARGET_DEPTH 16
 typedef struct {
-    unsigned l;
+    int32_t l;
     unsigned r;
 } ssrc_frame_t;
 
@@ -117,44 +119,29 @@ static inline void write_i2s_slot(int32_t data01, int32_t data23)
     write_i2s_slot_raw(a, b);
 }
 
-/* 384 kHz port service. A waiting S/PDIF pair is taken without waiting.
-   The port write runs on every iteration, so a late pair repeats the last
-   sample instead of stalling the port timer. TRS3 keeps a local 1 kHz saw. */
-unsafe static void play(volatile ssrc_link_t * unsafe link)
+/* 384 kHz closed-loop I2S port service paired with DCF_fast.S.
+   Dcf() owns p_adc_data and runs U_OUT = F(X - k*I_OUT) + G(I_OUT) at 384 kHz
+   (~0.74 us hot path for G=16, F=3). Slot 0 drives TRS1=U_OUT, TRS2=S/PDIF R;
+   Slot 1 drives TRS4/TRS3 silent (0) to avoid analog crosstalk into CLIO. */
+unsafe static void play(volatile ssrc_link_t * unsafe link,
+                        streaming chanend c_dcf_audio,
+                        streaming chanend c_dcf_i2s)
 {
-    unsigned phase384 = 0;
-    unsigned adc;
     unsigned rd = 0;
-    unsigned cur_l = 0;
+    int32_t cur_l = 0;
     unsigned cur_r = 0;
-    const unsigned inc384 = 11184811;
+    int32_t u_out;
+
     link->started = 1;
-    /* Each I2S slot is 32 bits, the ADC sample is the first 24.
-       partin(24) returns 8 BCLK before the slot ends, which is when
-       the following port write has to be posted. partin(8) then
-       throws away the padding so the next slot stays aligned.
-       A 192 kHz frame is taken every second 384 kHz frame.
-       Nothing else belongs in this loop: those 8 BCLK are the whole budget. */
 
-    /* First 192 kHz pair (two 384 kHz frames) peels off the initial missing
-       partin(8) so the main loop has zero startup or hold-parity branches. */
-    write_i2s_slot_raw(cur_l, cur_r);
-    adc = partin(p_adc_data, 24) << 8;
-    write_i2s_slot(adc, (int32_t)phase384);
-    partin(p_adc_data, 8);
-    partin(p_adc_data, 24);
-    phase384 += inc384;
-
-    write_i2s_slot_raw(cur_l, cur_r);
-    partin(p_adc_data, 8);
-    adc = partin(p_adc_data, 24) << 8;
-    write_i2s_slot(adc, (int32_t)phase384);
-    partin(p_adc_data, 8);
-    partin(p_adc_data, 24);
-    phase384 += inc384;
+    /* Pre-fill Frame 0 (Slot 0 + Slot 1) on the DAC ports starting at t + 97.
+       The second write blocks until t + 97 when Slot 0 enters the shift reg,
+       leaving 32 BCLKs (1.30 us) before Dcf's first ADC Slot 0 arrives at t + 129. */
+    write_i2s_slot_raw(0, 0);
+    write_i2s_slot_raw(0, 0);
 
     while (1) {
-        /* Even 384 kHz frame: take one pre-bitrev'd 192 kHz frame. */
+        /* Even 384 kHz frame: pop one 192 kHz sample from ASRC link. */
         if (rd != link->wr) {
             unsigned i = rd & (SSRC_RING - 1);
             int t_now;
@@ -165,28 +152,23 @@ unsafe static void play(volatile ssrc_link_t * unsafe link)
             rd++;
             link->rd = rd;
         }
-        write_i2s_slot_raw(cur_l, cur_r);
-        partin(p_adc_data, 8);
-        adc = partin(p_adc_data, 24) << 8;
-        write_i2s_slot(adc, (int32_t)phase384);
-        partin(p_adc_data, 8);
-        partin(p_adc_data, 24);
-        phase384 += inc384;
+        c_dcf_audio <: cur_l;
+        c_dcf_i2s :> u_out;
+        write_i2s_slot_raw(bitrev((unsigned)u_out) & 0xFFFFFF, cur_r);
+        write_i2s_slot_raw(0, 0);
 
-        /* Odd 384 kHz frame: hold the same 192 kHz frame. */
-        write_i2s_slot_raw(cur_l, cur_r);
-        partin(p_adc_data, 8);
-        adc = partin(p_adc_data, 24) << 8;
-        write_i2s_slot(adc, (int32_t)phase384);
-        partin(p_adc_data, 8);
-        partin(p_adc_data, 24);
-        phase384 += inc384;
+        /* Odd 384 kHz frame: hold the same 192 kHz X(n), run DCF at full 384 kHz. */
+        c_dcf_audio <: cur_l;
+        c_dcf_i2s :> u_out;
+        write_i2s_slot_raw(bitrev((unsigned)u_out) & 0xFFFFFF, cur_r);
+        write_i2s_slot_raw(0, 0);
     }
 }
 
-/* ES9080 is I2S master at 384 kHz. S/PDIF is 48 kHz and is not waited on.
-   DCF is not started. */
-unsafe static void i2s_dac(chanend c_status, volatile ssrc_link_t * unsafe link)
+/* ES9080 is I2S master at 384 kHz. DCF_fast.S runs closed-loop at 384 kHz on its
+   own logical core reading ES9826 ADC directly from p_adc_data. */
+unsafe static void i2s_dac(chanend c_status, chanend c_dcf_coef,
+                           volatile ssrc_link_t * unsafe link)
 {
     unsigned i;
     int adc_ok;
@@ -223,23 +205,31 @@ unsafe static void i2s_dac(chanend c_status, volatile ssrc_link_t * unsafe link)
     start_clock(clk_i2s);
     printf("\n");
     printf("============================================================\n");
-    printf("AUDIO START: S/PDIF 48 kHz ASRC to 192 kHz locked to the DAC. DAC running at %u Hz.\n", FS);
+    printf("AUDIO START: S/PDIF 48 kHz ASRC -> 192 kHz -> DCF_fast (G=16, F=3) @ %u Hz.\n", FS);
     printf("============================================================\n");
     fflush(stdout);
 
-    /* Rising WS + 97 BCLK. One less puts the sign bit early and the
-       positive crest is read as a negative sample. */
+    /* Lock both DAC and ADC ports to rising WS + 97 BCLK with empty buffers.
+       Dcf() applies t + 97 to p_adc_data internally. */
     p_wclk when pinseq(0) :> void;
     p_wclk when pinseq(1) :> void @ t;
+    clearbuf(p_adc_data);
     {
         unsigned sample_t = t + 97;
         #pragma loop unroll
         for (i = 0; i < 4; i++) {
+            clearbuf(p_dac_data[i]);
             asm("setpt res[%0] , %1 " :: "r"(p_dac_data[i]), "r"(sample_t));
         }
-        asm("setpt res[%0] , %1 " :: "r"(p_adc_data), "r"(sample_t));
     }
-    play(link);
+    {
+        streaming chan c_dcf_audio;
+        streaming chan c_dcf_i2s;
+        par {
+            Dcf(c_dcf_i2s, c_dcf_audio, c_dcf_coef, p_adc_data, t);
+            play(link, c_dcf_audio, c_dcf_i2s);
+        }
+    }
 }
 
 unsafe void audio_rx(streaming chanend c_audio, volatile ssrc_link_t * unsafe link)
@@ -322,7 +312,7 @@ unsafe void audio_rx(streaming chanend c_audio, volatile ssrc_link_t * unsafe li
                         acc_q15 += step_q15;
                         ts = origin + (int)(acc_q15 >> 15);
                         spdif_asrc_output(out_l, out_r, ts);
-                        link->buf[slot].l = bitrev((unsigned)out_l) & 0xFFFFFF;
+                        link->buf[slot].l = out_l;
                         link->buf[slot].r = bitrev((unsigned)out_r) & 0xFFFFFF;
                         wr++;
                     }
@@ -351,10 +341,44 @@ unsafe void audio_rx(streaming chanend c_audio, volatile ssrc_link_t * unsafe li
     }
 }
 
+/* 8-word runtime update protocol for DCF_fast.S:
+   bank 0..31 = SOS section (0..gbanks-1 = G, gbanks..gbanks+fbanks-1 = F)
+   bank >= 32 = update feedback gain k (Q30) in word 1 */
+void send_dcf_coef(chanend c_coef, unsigned bank,
+                   int32_t b0, int32_t b1, int32_t b2,
+                   int32_t a1, int32_t a2,
+                   unsigned gbanks, unsigned fbanks)
+{
+    master {
+        c_coef <: bank;
+        c_coef <: b0;
+        c_coef <: b1;
+        c_coef <: b2;
+        c_coef <: a1;
+        c_coef <: a2;
+        c_coef <: gbanks;
+        c_coef <: fbanks;
+    }
+}
+
+static void dcf_init_coefs(chanend c_dcf_coef)
+{
+    timer tmr;
+    unsigned now;
+
+    /* Keep chanend open so Dcf's UpdateCoef event never sees a closed channel.
+       Runtime updates use send_dcf_coef(c_dcf_coef, bank, b0, b1, b2, a1, a2, gbanks, fbanks). */
+    while (1) {
+        tmr :> now;
+        tmr when timerafter(now + 100000000) :> now;
+    }
+}
+
 int main(void)
 {
    
     chan c_status;
+    chan c_dcf_coef;
     //streaming chan c_spdif_rx;
     //streaming chan c_spdif_frames;
     streaming chan c_audio;
@@ -364,11 +388,11 @@ int main(void)
         on tile[0]: unsafe{
             ssrc_link_t link = { {{0, 0}}, 0, 0, 0, 0 };
             volatile ssrc_link_t * unsafe ptr = &link;
-                par {
+            par {
                 //spdif_collect(c_spdif_frames);
                 //spdif_bypass(c_audio);
                 audio_rx(c_audio, ptr);
-                i2s_dac(c_status, ptr);
+                i2s_dac(c_status, c_dcf_coef, ptr);
             }
         }
         on tile[1]: {
@@ -377,6 +401,7 @@ int main(void)
                 i2c_master(i2c, 1, p_scl, p_sda, 400); 
                 configure_DAC_ADC(c_status, i2c[0]); //configure DAC and ADC over I2C
                 spdif_rx(c_audio, p_spdif_in, clk_spdif, 48000);
+                dcf_init_coefs(c_dcf_coef);
                 //spdif_forward(c_spdif_rx, c_spdif_frames);
 
             }

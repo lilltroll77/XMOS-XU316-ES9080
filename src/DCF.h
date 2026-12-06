@@ -7,12 +7,12 @@
 #ifndef DCF_H_
 #define DCF_H_
 
-const int _GAIN = 0x40000000;
+extern const int _GAIN;
 
-void Dcf(streaming chanend c_I2S ,
-        streaming chanend c_Audio ,
-        chanend c_N,
-        in buffered port:32 p ,
-        unsigned t );
+void Dcf(streaming chanend c_I2S,
+         streaming chanend c_Audio,
+         chanend c_N,
+         in buffered port:32 p,
+         unsigned t);
 #endif /* DCF_H_ */
 
