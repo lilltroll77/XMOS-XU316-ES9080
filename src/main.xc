@@ -87,17 +87,22 @@ typedef struct {
     unsigned started;
 } ssrc_link_t;
 
+[[combinable]]
 static void configure_DAC_ADC(chanend c_status, client i2c_master_if i2c)
 {
-    int ADC_ok;
-    int DAC_ok;
-
     /* Tile 0 enables the LDO and the DAC, then sends this. I2C before that
        NACKs, and the inrush is what collapsed the USB supply. */
-    c_status :> int powered;
-    DAC_ok = init_DACMaster(i2c, DAC_MCLK_FS, DAC_USE_PLL);
-    ADC_ok = init_ADC_slave_384(i2c);
-    c_status <: (ADC_ok && DAC_ok);
+    while (1) {
+        select {
+        case c_status :> int powered:
+            {
+                int DAC_ok = init_DACMaster(i2c, DAC_MCLK_FS, DAC_USE_PLL);
+                int ADC_ok = init_ADC_slave_384(i2c);
+                c_status <: (ADC_ok && DAC_ok);
+            }
+            break;
+        }
+    }
 }
 
 /* Adjacent pins share a TRS jack. Reg 107 = 0xCC inverts CH3, CH4, CH7 and CH8.
@@ -361,22 +366,28 @@ void send_dcf_coef(chanend c_coef, unsigned bank,
     }
 }
 
+[[combinable]]
 static void dcf_init_coefs(chanend c_dcf_coef)
 {
     timer tmr;
-    unsigned now;
+    unsigned next_t;
+
+    tmr :> next_t;
+    next_t += 100000000;
 
     /* Keep chanend open so Dcf's UpdateCoef event never sees a closed channel.
        Runtime updates use send_dcf_coef(c_dcf_coef, bank, b0, b1, b2, a1, a2, gbanks, fbanks). */
     while (1) {
-        tmr :> now;
-        tmr when timerafter(now + 100000000) :> now;
+        select {
+        case tmr when timerafter(next_t) :> next_t:
+            next_t += 100000000;
+            break;
+        }
     }
 }
 
 int main(void)
 {
-   
     chan c_status;
     chan c_dcf_coef;
     //streaming chan c_spdif_rx;
@@ -398,12 +409,12 @@ int main(void)
         on tile[1]: {
             p_spdif_mux <: 0b1000; //select S/PDIF input
             par {
-                i2c_master(i2c, 1, p_scl, p_sda, 400); 
-                configure_DAC_ADC(c_status, i2c[0]); //configure DAC and ADC over I2C
                 spdif_rx(c_audio, p_spdif_in, clk_spdif, 48000);
-                dcf_init_coefs(c_dcf_coef);
-                //spdif_forward(c_spdif_rx, c_spdif_frames);
-
+                [[distribute]] i2c_master(i2c, 1, p_scl, p_sda, 400);
+                [[combine]] par {
+                    configure_DAC_ADC(c_status, i2c[0]); //configure DAC and ADC over I2C
+                    dcf_init_coefs(c_dcf_coef);
+                }
             }
         }
     }
