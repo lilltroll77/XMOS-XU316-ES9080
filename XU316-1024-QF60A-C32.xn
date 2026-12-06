@@ -3,6 +3,8 @@
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://www.xmos.com http://www.xmos.com">
   <Type>Board</Type>
+  <!-- Note: Even though Name/Package uses XU316-1024-QF60A-C32 for XTC compatibility,
+       the actual chip mounted on the PCB is the 3.3V QF60B variant (XU316-1024-QF60B-C32). -->
   <Name>XU316-1024-QF60A-C32</Name>
 
   <Declarations>
@@ -27,17 +29,32 @@
             <Port Location="XS1_PORT_1N" Name="PORT_DAC_DATA3"/>
             <Port Location="XS1_PORT_1O" Name="PORT_DAC_BCLK"/>
             <Port Location="XS1_PORT_1P" Name="PORT_DAC_WCLK"/>
+            <!-- X0_4E (XS1_PORT_4E):
+                   4E2 (X0D32) = ENSS    -> ES9311Q LDO (PS1, DAC sheet) pin 3 (ENSS)
+                   4E3 (X0D33) = ADC_ENA -> ES9826Q ADC (IC2) pin 7 (CHIP_EN) -->
+            <Port Location="XS1_PORT_4E" Name="PORT_X0_4E"/>
+            <!-- X0_4F (XS1_PORT_4F):
+                   4F1 (X0D29) = ENQD    -> ES9311Q LDO (PS1, DAC sheet) pin 2 (ENQD)
+                   4F2 (X0D30) = DAC_ENA -> ES9080Q DAC (IC4) pin 27 (CHIP_EN)
+                   4F3 (X0D31) = POW_ENA -> ES9311Q LDO (PS1, DAC sheet) pins 12 & 13 (EN1, EN2) -->
+            <Port Location="XS1_PORT_4F" Name="PORT_X0_4F"/>
+            <!-- X0_8D[4..7] (XS1_PORT_8D):
+                   8D4 (X0D40) -> ESP32-S3-MINI-1-N8 IO12 (pin 16)
+                   8D5 (X0D41) -> ES9826Q ADC (IC2) GPIO5 (pin 27)     + ESP32-S3-MINI-1-N8 IO13 (pin 17)
+                   8D6 (X0D42) -> ES9826Q ADC (IC2) GPIO6/HW3 (pin 28) + ESP32-S3-MINI-1-N8 IO14 (pin 18)
+                   8D7 (X0D43) -> ES9826Q ADC (IC2) GPIO4 (pin 26)     + ESP32-S3-MINI-1-N8 IO15 (pin 19) -->
             <Port Location="XS1_PORT_8D" Name="PORT_GPIO"/>
             <Port Location="XS1_PORT_16B" Name="PORT_MCLK_COUNT"/>
           </Tile>
           <Tile Number="1" Reference="tile[1]">
             <Port Location="XS1_PORT_1A" Name="PORT_SPDIF_IN"/>
             <Port Location="XS1_PORT_4A" Name="PORT_SPDIF_MUX"/>
-            <Port Location="XS1_PORT_1B" Name="PORT_BT_DATA"/>
-            <Port Location="XS1_PORT_1C" Name="PORT_BT_BCLK"/>
+            <Port Location="XS1_PORT_1B" Name="PORT_BT_DATA"/>  <!-- ESP32-S3-MINI-1-N8: IO33 (pin 28, I2S_DATA) -->
+            <Port Location="XS1_PORT_1C" Name="PORT_BT_BCLK"/>  <!-- ESP32-S3-MINI-1-N8: IO21 (pin 25, BCLK) -->
             <Port Location="XS1_PORT_1D" Name="PORT_APLL"/>
-            <Port Location="XS1_PORT_1G" Name="PORT_SDA"/>
-            <Port Location="XS1_PORT_1K" Name="PORT_SCL"/>
+            <Port Location="XS1_PORT_1F" Name="PORT_BT_WCLK"/>  <!-- ESP32-S3-MINI-1-N8: IO26 (pin 26, WCLK) -->
+            <Port Location="XS1_PORT_1G" Name="PORT_SDA"/>      <!-- ESP32-S3-MINI-1-N8: IO1  (pin 5, SDA) -->
+            <Port Location="XS1_PORT_1K" Name="PORT_SCL"/>      <!-- ESP32-S3-MINI-1-N8: IO0  (pin 4, SCL, boot strap) -->
           </Tile>
         </Node>
       </Nodes>
